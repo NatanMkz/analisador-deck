@@ -74,7 +74,7 @@ use serde::{Deserialize, Serialize};
 use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
-use ygo_core::{analysis, card, classify, deck as core_deck, hypergeom, simulation, ydk};
+use ygo_core::{analysis, card, classify, deck as core_deck, graph, hypergeom, simulation, ydk};
 
 /// Iteracoes de Monte Carlo quando o chamador nao pede um numero.
 ///
@@ -842,6 +842,180 @@ pub fn import_deck(request: Ts<ImportRequest>) -> Result<Ts<ImportOutcome>, JsEr
     .into_ts()?)
 }
 
+// --- grafo de dependencias ---
+
+/// Uma carta como no do grafo.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphNode {
+    pub id: u32,
+    pub name: String,
+    /// "main", "extra" ou "side".
+    pub zone: String,
+    pub copies: u32,
+    pub frame: Frame,
+    pub supertype: Supertype,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub archetype: Option<String>,
+    pub role: Role,
+    pub out_degree: u32,
+    pub in_degree: u32,
+}
+
+/// Uma aresta dirigida: `from` da acesso a `to`.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEdge {
+    pub from: u32,
+    pub to: u32,
+    /// "search", "special_summon", "send_to_gy", "set" ou "material".
+    pub kind: String,
+    /// O mesmo, em portugues, pronto para exibir.
+    pub kind_label: String,
+    /// De onde o efeito tira a carta: "deck", "hand", "graveyard", "extra"
+    /// ou "material".
+    pub source: String,
+    /// Quao confiavel e a inferencia, de 0 a 1.
+    pub confidence: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphHub {
+    pub id: u32,
+    pub name: String,
+    pub out_degree: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphMetricsView {
+    pub node_count: u32,
+    pub edge_count: u32,
+    /// Cartas sem nenhuma ligacao: nem buscam nem sao buscadas.
+    pub isolated: Vec<u32>,
+    /// As cartas com maior grau de saida: o motor do deck.
+    pub hubs: Vec<GraphHub>,
+    pub component_count: u32,
+    /// Fracao das cartas que estao no maior componente conexo.
+    pub largest_component_ratio: f64,
+    /// Cartas do extra deck que o main consegue alcancar, e as que nao.
+    pub extra_reachable: Vec<u32>,
+    pub extra_unreachable: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct DeckGraphView {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    /// Passcodes do deck que nao estavam na base.
+    pub unknown: Vec<u32>,
+    pub metrics: GraphMetricsView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphRequest {
+    pub deck: Deck,
+    pub cards: Vec<Card>,
+}
+
+fn zone_slug(z: core_deck::Zone) -> &'static str {
+    match z {
+        core_deck::Zone::Main => "main",
+        core_deck::Zone::Extra => "extra",
+        core_deck::Zone::Side => "side",
+    }
+}
+
+fn edge_kind_slug(k: graph::EdgeKind) -> &'static str {
+    match k {
+        graph::EdgeKind::Search => "search",
+        graph::EdgeKind::SpecialSummon => "special_summon",
+        graph::EdgeKind::SendToGy => "send_to_gy",
+        graph::EdgeKind::Set => "set",
+        graph::EdgeKind::Material => "material",
+    }
+}
+
+fn source_slug(s: graph::SourceZone) -> &'static str {
+    match s {
+        graph::SourceZone::Deck => "deck",
+        graph::SourceZone::Hand => "hand",
+        graph::SourceZone::Graveyard => "graveyard",
+        graph::SourceZone::Extra => "extra",
+        graph::SourceZone::Material => "material",
+    }
+}
+
+/// Monta o grafo de dependencias do deck.
+///
+/// Sincrono e caro como a analise: roda no Web Worker, nao na thread principal.
+#[wasm_bindgen(js_name = buildGraph)]
+pub fn build_graph(request: Ts<GraphRequest>) -> Result<Ts<DeckGraphView>, JsError> {
+    let req = request.to_rust()?;
+    let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
+    let deck: core_deck::Deck = req.deck.into();
+
+    let g = graph::build(&deck, &db);
+    let m = g.metrics();
+
+    Ok(DeckGraphView {
+        nodes: g
+            .nodes
+            .iter()
+            .map(|n| GraphNode {
+                id: n.id,
+                name: n.name.clone(),
+                zone: zone_slug(n.zone).to_string(),
+                copies: n.copies as u32,
+                frame: n.frame.into(),
+                supertype: n.supertype.into(),
+                archetype: n.archetype.clone(),
+                role: n.role.into(),
+                out_degree: n.out_degree as u32,
+                in_degree: n.in_degree as u32,
+            })
+            .collect(),
+        edges: g
+            .edges
+            .iter()
+            .map(|e| GraphEdge {
+                from: e.from,
+                to: e.to,
+                kind: edge_kind_slug(e.kind).to_string(),
+                kind_label: e.kind.label().to_string(),
+                source: source_slug(e.source).to_string(),
+                confidence: e.confidence,
+                reason: e.reason.clone(),
+            })
+            .collect(),
+        unknown: g.unknown.clone(),
+        metrics: GraphMetricsView {
+            node_count: m.node_count as u32,
+            edge_count: m.edge_count as u32,
+            isolated: m.isolated.clone(),
+            hubs: m
+                .hubs
+                .iter()
+                .map(|h| GraphHub {
+                    id: h.id,
+                    name: h.name.clone(),
+                    out_degree: h.out_degree as u32,
+                })
+                .collect(),
+            component_count: m.components.len() as u32,
+            largest_component_ratio: m.largest_component_ratio,
+            extra_reachable: m.extra_reach.reachable.iter().copied().collect(),
+            extra_unreachable: m.extra_reach.unreachable.iter().copied().collect(),
+        },
+    }
+    .into_ts()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,5 +1287,42 @@ mod tests {
     #[test]
     fn versao_nao_e_vazia() {
         assert!(!version().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests_grafo {
+    use super::*;
+
+    /// Os slugs atravessam a fronteira como texto solto e sao casados a mao no
+    /// TypeScript (`COR_ARESTA`, `LABEL_ARESTA`). Divergir nao quebra nada:
+    /// a aresta so perde a cor e vira cinza, calada. Este teste e o que
+    /// transforma esse silencio em falha de build.
+    #[test]
+    fn slugs_de_aresta_sao_os_que_o_site_espera() {
+        use graph::EdgeKind as K;
+        assert_eq!(edge_kind_slug(K::Search), "search");
+        assert_eq!(edge_kind_slug(K::SpecialSummon), "special_summon");
+        assert_eq!(edge_kind_slug(K::SendToGy), "send_to_gy");
+        assert_eq!(edge_kind_slug(K::Set), "set");
+        assert_eq!(edge_kind_slug(K::Material), "material");
+    }
+
+    #[test]
+    fn slugs_de_origem_sao_os_que_o_site_espera() {
+        use graph::SourceZone as S;
+        assert_eq!(source_slug(S::Deck), "deck");
+        assert_eq!(source_slug(S::Hand), "hand");
+        assert_eq!(source_slug(S::Graveyard), "graveyard");
+        assert_eq!(source_slug(S::Extra), "extra");
+        assert_eq!(source_slug(S::Material), "material");
+    }
+
+    #[test]
+    fn slugs_de_zona_sao_os_que_o_site_espera() {
+        use core_deck::Zone;
+        assert_eq!(zone_slug(Zone::Main), "main");
+        assert_eq!(zone_slug(Zone::Extra), "extra");
+        assert_eq!(zone_slug(Zone::Side), "side");
     }
 }

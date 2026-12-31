@@ -145,6 +145,36 @@ posterior à da impressão original. Numa consulta por `id` a própria API já
 filtra as artes, então quem escreveu um passcode específico no `.ydk` continua
 com ele.
 
+## O grafo de dependências
+
+O site desenha quem dá acesso a quem: a seta vai de quem busca, invoca, manda
+ao cemitério ou serve de material para a carta alcançada. O tamanho do nó é o
+grau de saída, então os motores do deck saltam à vista antes de qualquer
+leitura; a cor é o papel, a mesma da tabela de odds.
+
+O que torna isso utilizável não é o desenho, é o **corte por confiança**. A
+inferência é textual e pontua de 0.4 (alvo genérico, "adicione 1 monstro do
+Deck à sua mão") a 0.8 (nome próprio no texto da carta). Um deck real de 39
+cartas distintas gera **158 arestas**, e desenhar todas produz um novelo que
+não responde pergunta nenhuma — só 61 passam de 0.6. O filtro vem ligado em
+0.6 e é ajustável.
+
+Clicar numa carta apaga tudo que não for vizinho dela, e o painel lista o
+porquê de cada ligação, no texto que gerou a inferência. O painel também
+destaca duas coisas que valem uma revisão de lista: cartas **sem nenhuma
+ligação** e cartas do **extra deck que o main não alcança**.
+
+Duas decisões de implementação que não são óbvias:
+
+- O zoom pela roda do mouse fica **desligado**. O quadro tem 600px de altura no
+  meio de uma página que rola; com a roda capturada pelo canvas, quem chega no
+  grafo rolando fica preso nele. O zoom vai em botões, e arrastar continua
+  deslocando.
+- O Cytoscape entra por **import dinâmico**. Ele sozinho leva o bundle de 62 kB
+  para 514 kB, e o grafo só existe depois de uma análise — cobrar isso de quem
+  abriu a página e não colou nada seria desperdício. Com o code splitting, a
+  entrada fica em 75 kB e os 440 kB do Cytoscape só descem quando há grafo.
+
 ## Arquitetura, e por que ela é assim
 
 ```
@@ -331,7 +361,7 @@ cache está corrompido.
 
 **CLI (`ygo-cli`):** `analyze`, `hand`, `odds`, `validate` e `diff`.
 
-**Ponte WASM (`ygo-wasm`), 19 testes:** tipos TypeScript gerados a partir dos
+**Ponte WASM (`ygo-wasm`), 22 testes:** tipos TypeScript gerados a partir dos
 structs Rust via `tsify` — nenhuma interface é mantida nas duas linguagens.
 
 **Site (`web/`):** Svelte 5 + Vite, com o WASM rodando num Web Worker. Cem mil
@@ -366,8 +396,8 @@ Nibiru é medida por proxy.
 
 ## Roadmap
 
-1. Ligar `graph`, `vulnerability` e `optimizer` ao site: o grafo com
-   Cytoscape.js é a visualização que falta.
+1. Ligar `vulnerability` e `optimizer` ao CLI e ao site. O `graph` já está
+   ligado; estes dois continuam testados no núcleo e sem interface.
 2. Override manual da classificação por arquivo, com os acertos virando teste
    de regressão.
 3. Publicar o site estático no GitHub Pages.

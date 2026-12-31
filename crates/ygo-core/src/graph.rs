@@ -71,7 +71,7 @@ impl EdgeKind {
         match self {
             Self::Search => "busca",
             Self::SpecialSummon => "invoca",
-            Self::SendToGy => "manda ao cemiterio",
+            Self::SendToGy => "manda ao cemitério",
             Self::Set => "coloca virada em campo",
             Self::Material => "serve de material",
         }
@@ -389,7 +389,7 @@ fn coletar_arestas_de_efeito(
                     kind: rule.kind,
                     source,
                     confidence: spec.confidence(),
-                    reason: format!("{} \"{}\"", rule.kind.label(), spec.describe()),
+                    reason: format!("{}: {}", rule.kind.label(), spec.describe()),
                 });
             }
         }
@@ -430,7 +430,7 @@ fn coletar_arestas_de_material(
                 kind: EdgeKind::Material,
                 source: SourceZone::Material,
                 confidence: spec.confidence(),
-                reason: format!("{} para {}", EdgeKind::Material.label(), extra.name),
+                reason: format!("{}: {}", EdgeKind::Material.label(), extra.name),
             });
         }
     }

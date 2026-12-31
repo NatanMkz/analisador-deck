@@ -1,12 +1,21 @@
 <script lang="ts">
+  import Grafo from './lib/Grafo.svelte'
   import { analyzer } from './lib/analyzer'
   import { fetchCards, fetchCardsByName } from './lib/api'
   import { ROLE_COLOR, ROLE_LABEL, pct } from './lib/roles'
-  import type { Card, DeckAnalysis, Deck, ImportNote } from '../pkg/ygo_wasm'
+  import type {
+    Card,
+    DeckAnalysis,
+    Deck,
+    DeckGraphView,
+    ImportNote,
+  } from '../pkg/ygo_wasm'
 
   let entrada = $state('')
   let iteracoes = $state(100_000)
   let analise = $state<DeckAnalysis | null>(null)
+  /** O grafo e montado junto da analise, do mesmo deck ja resolvido. */
+  let grafo = $state<DeckGraphView | null>(null)
   let mao = $state<{ id: number; nome: string }[]>([])
   let carregando = $state(false)
   let erro = $state<string | null>(null)
@@ -70,6 +79,7 @@
     carregando = true
     erro = null
     analise = null
+    grafo = null
     const inicio = performance.now()
 
     try {
@@ -80,7 +90,10 @@
       // `$state.snapshot` e obrigatorio aqui: `deck` e um Proxy reativo do
       // Svelte 5, e Proxy nao sobrevive ao structured clone do postMessage.
       // Sem isto o worker recusa a mensagem com "could not be cloned".
-      analise = await analyzer.analyze($state.snapshot(deck), cards, iteracoes)
+      // Uma copia so do snapshot serve para as duas chamadas.
+      const instantaneo = $state.snapshot(deck)
+      analise = await analyzer.analyze(instantaneo, cards, iteracoes)
+      grafo = await analyzer.graph(instantaneo, cards)
       duracao = Math.round(performance.now() - inicio)
       await sortearMao()
     } catch (e) {
@@ -288,6 +301,12 @@
         {iteracoes.toLocaleString('pt-BR')} mãos simuladas em {duracao} ms, no seu navegador.
       </p>
     </section>
+
+    {#if grafo && grafo.nodes.length > 0}
+      <div class="mt-4">
+        <Grafo {grafo} />
+      </div>
+    {/if}
 
     <section class="mt-4 rounded-lg border border-[var(--color-borda)] bg-[var(--color-painel)] p-4">
       <div class="mb-3 flex items-center justify-between">

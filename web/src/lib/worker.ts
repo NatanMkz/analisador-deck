@@ -13,6 +13,7 @@
 import * as Comlink from 'comlink'
 import init, {
   analyzeDeck,
+  buildGraph,
   hypergeometric,
   importDeck,
   inspectImport,
@@ -25,6 +26,7 @@ import type {
   Card,
   Deck,
   DeckAnalysis,
+  DeckGraphView,
   DrawOdds,
   ImportInfo,
   ImportOutcome,
@@ -72,6 +74,12 @@ const api = {
     return analyzeDeck(req)
   },
 
+
+  /** Monta o grafo de dependencias: quem busca, invoca ou serve de material. */
+  async graph(deck: Deck, cards: Card[]): Promise<DeckGraphView> {
+    await garantirInit()
+    return buildGraph({ deck, cards })
+  },
   // Recebe os passcodes do main, nao o Deck inteiro: sortear mao so olha o main.
   async hand(main: number[], size: number, seed: number): Promise<number[]> {
     await garantirInit()
