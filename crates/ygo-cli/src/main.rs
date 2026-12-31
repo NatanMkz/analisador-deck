@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use ygo_core::analysis::{self, DeckAnalysis};
 use ygo_core::card::CardId;
 use ygo_core::condition::Condition;
+use ygo_core::cooccurrence::{self, Corpus, SynergyConfig, SynergyReport, Veredito};
 use ygo_core::db::CardDb;
 use ygo_core::diff::{self, Severity, ValidationReport};
 use ygo_core::dsl;
@@ -75,6 +76,45 @@ enum Command {
     },
     /// Mede de que o deck morre: dependencia de carta unica, handtraps e
     /// disputa pela Normal Summon.
+    /// Mede sinergia por co-ocorrencia num corpus de decks
+    #[command(
+        long_about = "Procura pares de cartas que aparecem juntos mais do que o \
+acaso explicaria, num diretorio de arquivos .ydk.\n\n\
+Cada par leva um p-valor pelo teste exato de Fisher e um q-valor corrigido \
+por Benjamini-Hochberg sobre todos os pares examinados. Sem essa correcao, \
+5% de milhares de pares passariam por descoberta.\n\n\
+O corpus e seu: aponte para uma pasta com os decks que voce tem o direito \
+de usar. A ferramenta nao baixa listas de lugar nenhum."
+    )]
+    Sinergia {
+        /// Pasta com arquivos .ydk, lida recursivamente
+        diretorio: PathBuf,
+
+        /// Minimo de decks em que uma carta precisa aparecer para ser considerada
+        #[arg(long, default_value_t = 3)]
+        min_decks_carta: usize,
+
+        /// Minimo de decks em que o par precisa aparecer junto
+        #[arg(long, default_value_t = 3)]
+        min_decks_par: usize,
+
+        /// Teto de falsos positivos aceito entre os pares aprovados
+        #[arg(long, default_value_t = 0.05)]
+        max_q: f64,
+
+        /// Lift minimo: 2.0 e "o dobro do acaso"
+        #[arg(long, default_value_t = 1.5)]
+        min_lift: f64,
+
+        /// Quantos pares mostrar
+        #[arg(long, default_value_t = 30)]
+        max_pares: usize,
+
+        /// Saida em JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     Vuln {
         /// Caminho da decklist.
         deck: PathBuf,
@@ -173,6 +213,74 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("  pelo menos 2 ....... {}", pct(d.at_least(2)));
             println!("  exatamente 0 ....... {}", pct(d.exactly(0)));
             println!("  copias esperadas ... {:.2}", d.expected());
+            Ok(())
+        }
+
+        Command::Sinergia {
+            diretorio,
+            min_decks_carta,
+            min_decks_par,
+            max_q,
+            min_lift,
+            max_pares,
+            json,
+        } => {
+            let arquivos = achar_ydk(&diretorio)?;
+            if arquivos.is_empty() {
+                return Err(format!("nenhum .ydk em {}", diretorio.display()).into());
+            }
+
+            // O .ydk ja traz passcodes, entao a mineracao inteira roda sem
+            // tocar a rede. So os nomes dos pares que sobrarem precisam da
+            // base, e eles sao poucas dezenas.
+            let mut corpus = Corpus::new();
+            let mut ilegiveis = Vec::new();
+            for a in &arquivos {
+                match std::fs::read_to_string(a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| ydk::parse(&t).map_err(|e| e.to_string()))
+                {
+                    Ok(d) => corpus.add(&d),
+                    Err(e) => ilegiveis.push(format!("{}: {e}", a.display())),
+                }
+            }
+
+            let cfg = SynergyConfig {
+                min_decks_per_card: min_decks_carta,
+                min_decks_per_pair: min_decks_par,
+                max_q,
+                min_lift,
+                max_pairs: max_pares,
+            };
+            let r = cooccurrence::mine(&corpus, &cfg);
+
+            if !ilegiveis.is_empty() {
+                eprintln!("{} arquivo(s) ignorado(s):", ilegiveis.len());
+                for i in &ilegiveis {
+                    eprintln!("  {i}");
+                }
+            }
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                let ids: Vec<CardId> = r
+                    .pairs
+                    .iter()
+                    .flat_map(|p| [p.a, p.b])
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let db = if ids.is_empty() {
+                    CardDb::default()
+                } else {
+                    ygo_data::Client::new(&cli.cache)
+                        .offline(cli.offline)
+                        .ensure_cards(&ids)?
+                        .0
+                };
+                imprimir_sinergia(&r, &db, &cfg, arquivos.len());
+            }
             Ok(())
         }
 
@@ -776,4 +884,107 @@ fn motivo(s: StopReason) -> &'static str {
         StopReason::StepLimit => "bateu no teto de trocas (--steps)",
         StopReason::NoCandidates => "nao sobrou troca legal",
     }
+}
+
+/// Todos os .ydk sob um diretorio, inclusive em subpastas.
+///
+/// Recursivo porque e assim que decks ficam guardados: por formato, por
+/// arquetipo, por data. Uma busca so no primeiro nivel acharia nada na
+/// maioria das pastas reais e a pessoa concluiria que a ferramenta e que
+/// esta quebrada.
+fn achar_ydk(raiz: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut achados = Vec::new();
+    let mut pilha = vec![raiz.to_path_buf()];
+    while let Some(dir) = pilha.pop() {
+        let entradas = std::fs::read_dir(&dir)
+            .map_err(|e| format!("nao consegui ler {}: {e}", dir.display()))?;
+        for e in entradas {
+            let caminho = e?.path();
+            if caminho.is_dir() {
+                pilha.push(caminho);
+            } else if caminho
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("ydk"))
+            {
+                achados.push(caminho);
+            }
+        }
+    }
+    achados.sort();
+    Ok(achados)
+}
+
+fn imprimir_sinergia(r: &SynergyReport, db: &CardDb, cfg: &SynergyConfig, arquivos: usize) {
+    titulo("Sinergia por co-ocorrencia");
+
+    println!(
+        "{} decks lidos de {} arquivo(s); {} cartas em {}+ decks; {} pares examinados.",
+        r.corpus_size, arquivos, r.cards_considered, cfg.min_decks_per_card, r.pairs_tested
+    );
+    println!();
+
+    match r.veredito {
+        Veredito::CorpusPequenoDemais => {
+            let piso = cooccurrence::decks_necessarios(r.cards_considered, cfg.max_q);
+            println!("Nao da para concluir nada deste corpus.");
+            println!();
+            for l in quebrar(
+                "Nao e que as cartas nao combinem: e que com este numero de decks nem um \
+                 par perfeito, presente em metade das listas e sempre junto, alcancaria o \
+                 corte depois de corrigir pelos pares examinados.",
+                68,
+            ) {
+                println!("  {l}");
+            }
+            println!();
+            if piso != usize::MAX {
+                println!("  Piso otimista: cerca de {piso} decks, e provavelmente mais.");
+            }
+        }
+        Veredito::NadaAcimaDoAcaso => {
+            println!("Nenhum par acima do acaso.");
+            println!();
+            for l in quebrar(
+                "Aqui o corpus da conta do recado, entao a resposta tem conteudo: as cartas \
+                 destes decks nao se agrupam de forma consistente. Decks muito parecidos \
+                 entre si ou muito diferentes uns dos outros produzem esse resultado.",
+                68,
+            ) {
+                println!("  {l}");
+            }
+        }
+        Veredito::Encontrou => {
+            println!(
+                "{} par(es) com q <= {:.3} e lift >= {:.1}:",
+                r.pairs.len(),
+                cfg.max_q,
+                cfg.min_lift
+            );
+            println!();
+            for p in &r.pairs {
+                println!("  {}", nome_de(db, p.a));
+                println!("  + {}", nome_de(db, p.b));
+                println!(
+                    "      lift {:.1}x   juntos em {} de {} decks (esperado {:.1})   q={:.2e}",
+                    p.lift, p.decks_both, r.corpus_size, p.expected_both, p.q_value
+                );
+                println!();
+            }
+            for l in quebrar(
+                "lift e o tamanho do efeito: 3,0 e tres vezes mais junto do que o acaso daria. \
+                 q e a chance de o par ser ruido, ja corrigida pelo numero de pares examinados. \
+                 Co-ocorrencia nao e causa: duas cartas podem andar juntas por fazerem parte do \
+                 mesmo pacote, sem interagirem entre si.",
+                68,
+            ) {
+                println!("  {l}");
+            }
+        }
+    }
+}
+
+fn nome_de(db: &CardDb, id: CardId) -> String {
+    db.get(id)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| format!("#{id}"))
 }

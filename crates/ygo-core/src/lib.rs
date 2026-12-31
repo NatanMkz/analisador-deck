@@ -29,6 +29,7 @@ pub mod analysis;
 pub mod card;
 pub mod classify;
 pub mod condition;
+pub mod cooccurrence;
 pub mod db;
 pub mod deck;
 pub mod diff;

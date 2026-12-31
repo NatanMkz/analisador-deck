@@ -331,6 +331,91 @@ ferramenta não explica que descartou a troca de propósito.
 
 O deck nunca é alterado: o relatório é uma sugestão.
 
+## Sinergia que foi medida
+
+O resto da ferramenta infere sinergia lendo o texto da carta. Isso acerta o
+que está escrito — "busca um monstro Blue-Eyes" — e é cego para o que não
+está: duas cartas que todo mundo joga junto porque funciona, sem que nenhuma
+mencione a outra.
+
+`ygo sinergia` mede isso num corpus de decks:
+
+```bash
+ygo sinergia ./meus-decks
+ygo sinergia ./meus-decks --min-lift 2.0 --max-q 0.01 --json
+```
+
+O corpus é uma pasta de `.ydk`, lida recursivamente. **A ferramenta não baixa
+listas de lugar nenhum** — veja [De onde não vêm as listas](#de-onde-não-vêm-as-listas).
+
+### Dois números, e por que são dois
+
+`lift` é o tamanho do efeito: 3,0 significa que o par aparece junto três vezes
+mais do que apareceria se as escolhas fossem independentes.
+
+Sozinho ele mente. Duas cartas que aparecem em dois decks, os mesmos dois, dão
+lift enorme e não provam nada. Por isso cada par também leva um p-valor pelo
+**teste exato de Fisher** — que é a mesma hipergeométrica que o resto do
+projeto usa para "qual a chance de abrir com esta carta", com a população
+sendo o corpus, os sucessos os decks que têm A e as compras os decks que têm B.
+
+E há um terceiro número implícito, que é onde quase toda ferramenta caseira
+erra. Um corpus de 300 cartas gera cerca de 45 mil pares; a 5%, o acaso
+sozinho entrega ~2 250 pares "significativos". Sem corrigir, a lista de
+sinergias seria majoritariamente ruído com cara de descoberta. O `q` é o
+p-valor ajustado por **Benjamini-Hochberg sobre todos os pares examinados**,
+e não só sobre os que sobreviveram aos filtros — filtrar primeiro e corrigir
+depois é escolher os casos extremos e então perguntar se são extremos.
+
+### Quando a resposta é "não sei"
+
+A ferramenta distingue três situações, porque elas querem dizer coisas
+diferentes:
+
+| Veredito | Significa |
+| --- | --- |
+| Encontrou | Há pares acima do acaso |
+| Nada acima do acaso | O corpus dá conta, e a resposta tem conteúdo: estas cartas não se agrupam |
+| Corpus pequeno demais | Nem um par perfeito passaria; o problema é o tamanho, não as cartas |
+
+No terceiro caso ela diz quantos decks seriam precisos — um piso otimista,
+calculado supondo o par mais extremo possível.
+
+### Como sei que funciona
+
+Além dos testes de unidade, a cauda hipergeométrica em espaço logarítmico é
+conferida contra a `hypergeom` já testada do projeto, para todo `n` até 99 e
+todas as margens: são a mesma conta por caminhos diferentes, e divergir
+significa que uma das duas está errada. O espaço logarítmico existe porque
+`binomial` em `f64` passa de 1e308 por volta de mil decks e vira `NaN` — que
+não apareceria como erro, apareceria como par faltando na lista.
+
+A validação de ponta a ponta usa um corpus sintético com sinergia plantada:
+60 decks, dois núcleos de 8 cartas em 30 decks cada, mais 3 staples presentes
+em todos e 27 cartas de ruído sorteadas. De 1 035 pares examinados, a
+ferramenta aprovou exatamente os 56 pares plantados — nenhum par cruzado,
+nenhuma staple, nenhum ruído.
+
+### De onde não vêm as listas
+
+Decks de torneio seriam o corpus ideal, e a fonte óbvia está fechada. A
+política de decklists da YGOPRODeck diz que não condona a raspagem das listas
+deles, que a restrição *"applies to all automated scripts, bots, crawlers, AI
+agents and AI-assisted development tools"*, que atribuição ou reduzir a
+frequência não constituem permissão, e que não há exceções — com blacklist de
+servidor para quem insiste.
+
+Então o corpus é seu. Aponte a ferramenta para decks que você tem o direito de
+usar. O motor funciona com qualquer corpus; o que falta é um conjunto de
+listas de torneio que possa ser redistribuído, e isso não é um problema de
+código.
+
+### O que isso não prova
+
+Co-ocorrência não é causa. Duas cartas podem andar juntas por fazerem parte do
+mesmo pacote pré-montado, sem interagirem entre si. O número diz que elas
+andam juntas e com que confiança; dizer *por quê* continua sendo com você.
+
 ## O grafo de dependências
 
 O site desenha quem dá acesso a quem: a seta vai de quem busca, invoca, manda
@@ -530,7 +615,7 @@ cargo build -p ygo-wasm --target wasm32-unknown-unknown
 
 Tudo abaixo tem teste e foi verificado rodando, não só compilando.
 
-**Núcleo (`ygo-core`), 259 testes:**
+**Núcleo (`ygo-core`), 273 testes:**
 
 - Parser e serializador de `.ydk`, ida e volta preservando o deck, erro com
   número da linha, tolerância a CRLF e comentários.
@@ -554,6 +639,10 @@ Tudo abaixo tem teste e foi verificado rodando, não só compilando.
   completo, em vez de parar no primeiro erro.
 - `overrides`: correção manual da classificação, com erro apontando a linha e
   aviso para entrada que não casou com nenhuma carta.
+- `cooccurrence`: sinergia medida num corpus de decks, com teste exato de
+  Fisher e correção de multiplicidade. **Só no CLI**: o site não tem corpus, e
+  a interface certa para isso seria consumir uma tabela já calculada, não
+  pedir que alguém arraste 300 arquivos para o navegador.
 
 O site também desenha o deck com as imagens das cartas; de onde elas vêm
 está em [O deck como ele é olhado](#o-deck-como-ele-é-olhado).
