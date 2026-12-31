@@ -74,7 +74,10 @@ use serde::{Deserialize, Serialize};
 use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
-use ygo_core::{analysis, card, classify, deck as core_deck, graph, hypergeom, simulation, ydk};
+use ygo_core::{
+    analysis, card, classify, condition, deck as core_deck, dsl, graph, hypergeom, simulation,
+    vulnerability, ydk,
+};
 
 /// Iteracoes de Monte Carlo quando o chamador nao pede um numero.
 ///
@@ -1016,6 +1019,175 @@ pub fn build_graph(request: Ts<GraphRequest>) -> Result<Ts<DeckGraphView>, JsErr
     .into_ts()?)
 }
 
+// --- vulnerabilidade ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct FailurePointView {
+    pub card: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub name: Option<String>,
+    pub copies: u32,
+    /// P(a mao para de funcionar sem esta carta | a mao funcionava).
+    pub dependency: f64,
+    pub playable_hands: u32,
+    pub broken_hands: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct HandTrapImpactView {
+    /// "ash", "droll", "nibiru" ou "imperm".
+    pub handtrap: String,
+    pub label: String,
+    /// "breaks" (a mao para de funcionar) ou "exposes" (funciona, mas o board
+    /// fica sujeito a ser varrido).
+    pub kind: String,
+    pub ratio_of_playable: f64,
+    pub share_of_all_hands: f64,
+    pub affected_hands: u32,
+    /// A aproximacao usada, em uma frase.
+    pub model: String,
+    /// Quando o numero e teto e nao estimativa.
+    ///
+    /// Vem calculado daqui de proposito: o criterio e sutil — acontece quando
+    /// a condicao de mao jogavel depende do grupo que a handtrap ataca, e
+    /// entao remover o grupo inteiro quebra por definicao. Deixar o site
+    /// reimplementar o limiar seria duas fontes de verdade para a mesma regra.
+    pub is_ceiling: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalSummonView {
+    pub cards: Vec<u32>,
+    pub competing_copies: u32,
+    pub hand_size: u32,
+    pub chance_none: f64,
+    pub chance_exactly_one: f64,
+    pub chance_two_or_more: f64,
+    pub expected_in_hand: f64,
+    pub expected_dead_copies: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct VulnerabilityView {
+    /// A condicao medida, normalizada — serve de legenda para todo o resto.
+    pub combo: String,
+    pub playable_rate: f64,
+    pub failure_points: Vec<FailurePointView>,
+    pub handtraps: Vec<HandTrapImpactView>,
+    pub normal_summon: NormalSummonView,
+    pub iterations: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct VulnerabilityRequest {
+    pub deck: Deck,
+    pub cards: Vec<Card>,
+    /// Condicao de "mao jogavel" na DSL. Omitida, usa `starter >= 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub combo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub iterations: Option<u32>,
+}
+
+fn handtrap_slug(h: vulnerability::HandTrap) -> &'static str {
+    match h {
+        vulnerability::HandTrap::Ash => "ash",
+        vulnerability::HandTrap::Droll => "droll",
+        vulnerability::HandTrap::Nibiru => "nibiru",
+        vulnerability::HandTrap::Imperm => "imperm",
+    }
+}
+
+fn impact_slug(k: vulnerability::ImpactKind) -> &'static str {
+    match k {
+        vulnerability::ImpactKind::Breaks => "breaks",
+        vulnerability::ImpactKind::Exposes => "exposes",
+    }
+}
+
+/// Mede de que o deck morre: dependencia de carta unica, handtraps do
+/// oponente e disputa pela Normal Summon.
+///
+/// Sincrono e caro como a analise: roda no Web Worker.
+#[wasm_bindgen(js_name = analyzeVulnerability)]
+pub fn analyze_vulnerability(
+    request: Ts<VulnerabilityRequest>,
+) -> Result<Ts<VulnerabilityView>, JsError> {
+    let req = request.to_rust()?;
+    let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
+    let deck: core_deck::Deck = req.deck.into();
+    let (grupos, _) = analysis::groups_from_roles(&deck, &db);
+
+    let combo = match req.combo.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => {
+            dsl::parse(t).map_err(|e| JsError::new(&format!("combo invalido: {e}")))?
+        }
+        _ => condition::Condition::at_least("starter", 1),
+    };
+
+    let iterations = req.iterations.unwrap_or(DEFAULT_ITERATIONS) as usize;
+    let cfg = vulnerability::VulnerabilityConfig::default().with_simulation(
+        simulation::SimulationConfig {
+            iterations,
+            ..simulation::SimulationConfig::default()
+        },
+    );
+
+    let r = vulnerability::analyze_vulnerability(&deck, &db, &grupos, &combo, &cfg)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+
+    Ok(VulnerabilityView {
+        combo: dsl::to_string(&combo),
+        playable_rate: r.playable_rate,
+        failure_points: r
+            .failure_points
+            .iter()
+            .map(|f| FailurePointView {
+                card: f.card,
+                name: f.name.clone(),
+                copies: f.copies as u32,
+                dependency: f.dependency,
+                playable_hands: f.playable_hands as u32,
+                broken_hands: f.broken_hands as u32,
+            })
+            .collect(),
+        handtraps: r
+            .handtraps
+            .iter()
+            .map(|h| HandTrapImpactView {
+                handtrap: handtrap_slug(h.handtrap).to_string(),
+                label: h.label.clone(),
+                kind: impact_slug(h.kind).to_string(),
+                ratio_of_playable: h.ratio_of_playable,
+                share_of_all_hands: h.share_of_all_hands,
+                affected_hands: h.affected_hands as u32,
+                model: h.model.clone(),
+                is_ceiling: h.ratio_of_playable >= 0.999,
+            })
+            .collect(),
+        normal_summon: NormalSummonView {
+            cards: r.normal_summon.cards.clone(),
+            competing_copies: r.normal_summon.competing_copies as u32,
+            hand_size: r.normal_summon.hand_size as u32,
+            chance_none: r.normal_summon.chance_none,
+            chance_exactly_one: r.normal_summon.chance_exactly_one,
+            chance_two_or_more: r.normal_summon.chance_two_or_more,
+            expected_in_hand: r.normal_summon.expected_in_hand,
+            expected_dead_copies: r.normal_summon.expected_dead_copies,
+        },
+        iterations: iterations as u32,
+    }
+    .into_ts()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,6 +1488,22 @@ mod tests_grafo {
         assert_eq!(source_slug(S::Graveyard), "graveyard");
         assert_eq!(source_slug(S::Extra), "extra");
         assert_eq!(source_slug(S::Material), "material");
+    }
+
+    #[test]
+    fn slugs_de_handtrap_sao_os_que_o_site_espera() {
+        use vulnerability::HandTrap as H;
+        assert_eq!(handtrap_slug(H::Ash), "ash");
+        assert_eq!(handtrap_slug(H::Droll), "droll");
+        assert_eq!(handtrap_slug(H::Nibiru), "nibiru");
+        assert_eq!(handtrap_slug(H::Imperm), "imperm");
+    }
+
+    #[test]
+    fn slugs_de_impacto_sao_os_que_o_site_espera() {
+        use vulnerability::ImpactKind as I;
+        assert_eq!(impact_slug(I::Breaks), "breaks");
+        assert_eq!(impact_slug(I::Exposes), "exposes");
     }
 
     #[test]

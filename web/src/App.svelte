@@ -1,5 +1,6 @@
 <script lang="ts">
   import Grafo from './lib/Grafo.svelte'
+  import Vulnerabilidade from './lib/Vulnerabilidade.svelte'
   import { analyzer } from './lib/analyzer'
   import { fetchCards, fetchCardsByName } from './lib/api'
   import { ROLE_COLOR, ROLE_LABEL, pct } from './lib/roles'
@@ -8,6 +9,7 @@
     DeckAnalysis,
     Deck,
     DeckGraphView,
+    VulnerabilityView,
     ImportNote,
   } from '../pkg/ygo_wasm'
 
@@ -16,6 +18,13 @@
   let analise = $state<DeckAnalysis | null>(null)
   /** O grafo e montado junto da analise, do mesmo deck ja resolvido. */
   let grafo = $state<DeckGraphView | null>(null)
+  /**
+   * A vulnerabilidade vem depois, e nao junto: ela roda uma simulacao por
+   * carta candidata a ponto de falha, entao custa uma ordem de grandeza mais
+   * que a analise. Mostrar o resto da pagina antes dela evita prender a tela.
+   */
+  let vuln = $state<VulnerabilityView | null>(null)
+  let calculandoVuln = $state(false)
   let mao = $state<{ id: number; nome: string }[]>([])
   let carregando = $state(false)
   let erro = $state<string | null>(null)
@@ -80,6 +89,7 @@
     erro = null
     analise = null
     grafo = null
+    vuln = null
     const inicio = performance.now()
 
     try {
@@ -96,6 +106,14 @@
       grafo = await analyzer.graph(instantaneo, cards)
       duracao = Math.round(performance.now() - inicio)
       await sortearMao()
+
+      // Fora do cronometro e depois da primeira pintura, de proposito.
+      calculandoVuln = true
+      try {
+        vuln = await analyzer.vulnerability(instantaneo, cards, iteracoes)
+      } finally {
+        calculandoVuln = false
+      }
     } catch (e) {
       erro = e instanceof Error ? e.message : String(e)
       analise = null
@@ -301,6 +319,14 @@
         {iteracoes.toLocaleString('pt-BR')} mãos simuladas em {duracao} ms, no seu navegador.
       </p>
     </section>
+
+    {#if calculandoVuln}
+      <p class="mt-4 text-sm text-[var(--color-apagado)]">Medindo vulnerabilidade…</p>
+    {:else if vuln}
+      <div class="mt-4">
+        <Vulnerabilidade {vuln} />
+      </div>
+    {/if}
 
     {#if grafo && grafo.nodes.length > 0}
       <div class="mt-4">

@@ -13,6 +13,7 @@
 import * as Comlink from 'comlink'
 import init, {
   analyzeDeck,
+  analyzeVulnerability,
   buildGraph,
   hypergeometric,
   importDeck,
@@ -28,6 +29,7 @@ import type {
   DeckAnalysis,
   DeckGraphView,
   DrawOdds,
+  VulnerabilityView,
   ImportInfo,
   ImportOutcome,
 } from '../../pkg/ygo_wasm'
@@ -74,6 +76,23 @@ const api = {
     return analyzeDeck(req)
   },
 
+
+  /**
+   * Mede de que o deck morre: dependencia de carta unica, handtraps do
+   * oponente e disputa pela Normal Summon.
+   *
+   * `combo` e a condicao que define "mao jogavel", na DSL; omitida, usa
+   * `starter >= 1`, a mesma pergunta do resto da ferramenta.
+   */
+  async vulnerability(
+    deck: Deck,
+    cards: Card[],
+    iterations: number,
+    combo?: string,
+  ): Promise<VulnerabilityView> {
+    await garantirInit()
+    return analyzeVulnerability({ deck, cards, iterations, combo })
+  },
 
   /** Monta o grafo de dependencias: quem busca, invoca ou serve de material. */
   async graph(deck: Deck, cards: Card[]): Promise<DeckGraphView> {

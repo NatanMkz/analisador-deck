@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use ygo_core::analysis::{DeckAnalysis, analyze};
+use ygo_core::analysis::{self, DeckAnalysis, analyze};
 use ygo_core::card::CardId;
+use ygo_core::condition::Condition;
 use ygo_core::db::CardDb;
 use ygo_core::diff::{self, Severity, ValidationReport};
+use ygo_core::dsl;
 use ygo_core::import::{self, Imported};
+use ygo_core::simulation::SimulationConfig;
 use ygo_core::simulation::sample_hand;
+use ygo_core::vulnerability::{self, VulnerabilityConfig, VulnerabilityReport};
 use ygo_core::{hypergeom, ydk};
 
 #[derive(Parser)]
@@ -58,6 +62,22 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Mede de que o deck morre: dependencia de carta unica, handtraps e
+    /// disputa pela Normal Summon.
+    Vuln {
+        /// Caminho da decklist.
+        deck: PathBuf,
+        /// Condicao que define "mao jogavel", na DSL. Padrao: `starter >= 1`.
+        #[arg(long)]
+        combo: Option<String>,
+        /// Quantas maos simular.
+        #[arg(long, default_value_t = 100_000)]
+        iterations: usize,
+        /// Emitir JSON em vez de texto.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Converte uma decklist de outro formato para .ydk.
     Import {
         /// Arquivo de origem: .ydk, JSON do Tabletop Simulator ou lista textual.
@@ -109,6 +129,40 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("  pelo menos 2 ....... {}", pct(d.at_least(2)));
             println!("  exatamente 0 ....... {}", pct(d.exactly(0)));
             println!("  copias esperadas ... {:.2}", d.expected());
+            Ok(())
+        }
+
+        Command::Vuln {
+            deck,
+            combo,
+            iterations,
+            json,
+        } => {
+            let (imp, db, _) = carregar(&deck, &cli.cache, cli.offline)?;
+            imprimir_notas(&imp);
+            let parsed = imp.deck;
+
+            let (grupos, _) = analysis::groups_from_roles(&parsed, &db);
+
+            // Sem `--combo`, a pergunta e a mesma do resto da ferramenta:
+            // "esta mao abre?" significa ter pelo menos um starter.
+            let condicao = match &combo {
+                Some(texto) => dsl::parse(texto).map_err(|e| format!("combo invalido: {e}"))?,
+                None => Condition::at_least("starter", 1),
+            };
+
+            let cfg = VulnerabilityConfig::default().with_simulation(SimulationConfig {
+                iterations,
+                ..SimulationConfig::default()
+            });
+
+            let r = vulnerability::analyze_vulnerability(&parsed, &db, &grupos, &condicao, &cfg)?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                imprimir_vulnerabilidade(&r, &condicao);
+            }
             Ok(())
         }
 
@@ -260,6 +314,28 @@ fn pct(p: f64) -> String {
     format!("{:>6.2}%", p * 100.0)
 }
 
+/// Quebra o texto em linhas de no maximo `largura`, sem cortar palavra.
+///
+/// Os textos de modelo das handtraps tem varias frases: impressos inteiros,
+/// estouram a largura do terminal e o leitor perde a coluna.
+fn quebrar(texto: &str, largura: usize) -> Vec<String> {
+    let mut linhas = Vec::new();
+    let mut atual = String::new();
+    for palavra in texto.split_whitespace() {
+        if !atual.is_empty() && atual.len() + 1 + palavra.len() > largura {
+            linhas.push(std::mem::take(&mut atual));
+        }
+        if !atual.is_empty() {
+            atual.push(' ');
+        }
+        atual.push_str(palavra);
+    }
+    if !atual.is_empty() {
+        linhas.push(atual);
+    }
+    linhas
+}
+
 fn titulo(t: &str) {
     println!("\n{t}");
     println!("{}", "-".repeat(t.len()));
@@ -389,4 +465,74 @@ fn imprimir(a: &DeckAnalysis, db: &CardDb, caminho: &Path, val: &ValidationRepor
     }
 
     println!();
+}
+
+fn imprimir_vulnerabilidade(r: &VulnerabilityReport, combo: &Condition) {
+    titulo("Vulnerabilidade");
+    println!(
+        "  mao jogavel: {}  ({})",
+        pct(r.playable_rate),
+        dsl::to_string(combo)
+    );
+
+    if r.playable_rate <= 0.0 {
+        println!("\n  Nenhuma mao satisfaz a condicao; nao ha o que medir abaixo.");
+        return;
+    }
+
+    titulo("Dependencia de carta unica");
+    println!("  Fracao das maos jogaveis que param de funcionar sem a carta.");
+    if r.failure_points.is_empty() {
+        println!("  (nenhuma carta e insubstituivel)");
+    } else {
+        for f in &r.failure_points {
+            let nome = f.name.as_deref().unwrap_or("<desconhecida>");
+            // A marca poupa o leitor de comparar numeros: so o que passa de
+            // 0.7 merece ser encarado como ponto unico de falha de verdade.
+            let marca = if f.dependency >= 0.7 { "!!" } else { "  " };
+            println!("  {marca} {}  {}x  {}", pct(f.dependency), f.copies, nome);
+        }
+    }
+
+    titulo("Handtraps do oponente");
+    for h in &r.handtraps {
+        let efeito = match h.kind {
+            ygo_core::vulnerability::ImpactKind::Breaks => "quebra",
+            ygo_core::vulnerability::ImpactKind::Exposes => "expoe",
+        };
+        println!("  {}  {:<18} {efeito}", pct(h.ratio_of_playable), h.label);
+        for linha in quebrar(&h.model, 68) {
+            println!("      {linha}");
+        }
+        // Um 100% redondo quase sempre e tautologia, nao descoberta: acontece
+        // quando o grupo que a handtrap ataca e o mesmo que define a mao
+        // jogavel. Dizer isso evita que o numero seja lido como medicao.
+        if h.ratio_of_playable >= 0.999 {
+            for linha in quebrar(
+                "ATENCAO: 100% porque a condicao de mao jogavel depende do \
+                 grupo que esta handtrap ataca — removido o grupo inteiro, ela \
+                 nunca se sustenta. E teto, nao estimativa: so vale como \
+                 medida se o combo tiver caminho que dispense esse grupo.",
+                68,
+            ) {
+                println!("      {linha}");
+            }
+        }
+    }
+
+    let n = &r.normal_summon;
+    titulo("Disputa pela Normal Summon");
+    println!(
+        "  {} cartas distintas, {} copias competindo em mao de {}",
+        n.cards.len(),
+        n.competing_copies,
+        n.hand_size
+    );
+    println!("  nenhuma na mao:      {}", pct(n.chance_none));
+    println!("  exatamente uma:      {}", pct(n.chance_exactly_one));
+    println!(
+        "  duas ou mais:        {}  <- uma delas nasce morta",
+        pct(n.chance_two_or_more)
+    );
+    println!("  copias mortas/mao:   {:.2}", n.expected_dead_copies);
 }

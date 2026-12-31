@@ -151,6 +151,53 @@ posterior à da impressão original. Numa consulta por `id` a própria API já
 filtra as artes, então quem escreveu um passcode específico no `.ydk` continua
 com ele.
 
+## De que o deck morre
+
+O comando `vuln` e a seção equivalente no site respondem três perguntas que a
+taxa de abertura esconde, todas condicionadas a **a mão funcionava** — sem esse
+condicionamento os números não se comparam entre si.
+
+```console
+$ ygo vuln exemplos/blue-eyes.ydk
+
+Vulnerabilidade
+---------------
+  mao jogavel:  74.05%  (starter >= 1)
+
+Dependencia de carta unica
+--------------------------
+  Fracao das maos jogaveis que param de funcionar sem a carta.
+      19.52%  3x  Sage with Eyes of Blue
+      19.41%  3x  Master with Eyes of Blue
+      19.27%  3x  The White Stone of Ancients
+
+Disputa pela Normal Summon
+--------------------------
+  3 cartas distintas, 9 copias competindo em mao de 5
+  duas ou mais:         31.14%  <- uma delas nasce morta
+  copias mortas/mao:   0.38
+```
+
+Três leituras, em ordem de quem controla o problema: o que depende de você
+(uma carta insubstituível), o que depende do oponente (handtraps) e o atrito
+mecânico do turno (a única Normal Summon).
+
+A parte das handtraps é a mais delicada, e por isso cada número vem com o
+modelo que o produziu escrito ao lado, no terminal e na tela. Não há motor de
+regras aqui: Ash é aproximada tirando uma cópia de buscador da mão, Nibiru
+pelo tamanho do motor na mão. São heurísticas com limite conhecido, e um
+número sem a ressalva venderia uma precisão que elas não têm.
+
+Um caso merece atenção especial. Quando a condição de mão jogável depende do
+mesmo grupo que a handtrap ataca — o padrão, já que `starter >= 1` e o grupo
+que busca costumam coincidir — remover o grupo inteiro quebra a mão **por
+definição**. Droll marca 100% nesses casos, e esse 100% é teto, não medida. A
+ferramenta diz isso explicitamente em vez de deixar o número falar sozinho.
+
+A disputa de Normal Summon é a única das três que não é simulada: é
+hipergeométrica exata, incluindo o valor esperado de cópias mortas,
+`E[max(0, X-1)]`.
+
 ## O grafo de dependências
 
 O site desenha quem dá acesso a quem: a seta vai de quem busca, invoca, manda
@@ -303,6 +350,12 @@ cargo run -p ygo-cli -- analyze exemplos/blue-eyes.ydk
 # mais iteracoes, ou saida JSON para outra ferramenta consumir
 cargo run -p ygo-cli -- analyze exemplos/blue-eyes.ydk --iterations 500000 --json
 
+# de que o deck morre
+cargo run -p ygo-cli -- vuln exemplos/blue-eyes.ydk
+
+# a mesma analise com outra definicao de "mao jogavel", na DSL
+cargo run -p ygo-cli -- vuln exemplos/blue-eyes.ydk --combo "starter >= 1 and consistency >= 1"
+
 # uma mao inicial, reproduzivel pela semente
 cargo run -p ygo-cli -- hand exemplos/blue-eyes.ydk --seed 7 --size 6
 
@@ -367,7 +420,7 @@ cache está corrompido.
 
 **CLI (`ygo-cli`):** `analyze`, `hand`, `odds`, `validate` e `diff`.
 
-**Ponte WASM (`ygo-wasm`), 22 testes:** tipos TypeScript gerados a partir dos
+**Ponte WASM (`ygo-wasm`), 24 testes:** tipos TypeScript gerados a partir dos
 structs Rust via `tsify` — nenhuma interface é mantida nas duas linguagens.
 
 **Site (`web/`):** Svelte 5 + Vite, com o WASM rodando num Web Worker. Cem mil
@@ -402,8 +455,8 @@ Nibiru é medida por proxy.
 
 ## Roadmap
 
-1. Ligar `vulnerability` e `optimizer` ao CLI e ao site. O `graph` já está
-   ligado; estes dois continuam testados no núcleo e sem interface.
+1. Ligar `optimizer` ao CLI e ao site. `graph` e `vulnerability` já estão
+   ligados; este continua testado no núcleo e sem interface.
 2. Override manual da classificação por arquivo, com os acertos virando teste
    de regressão.
 3. Minerar listas de torneio para inferir sinergia por co-ocorrência.
