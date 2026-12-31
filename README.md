@@ -1,12 +1,18 @@
 # analisador-deck
 
-Analisador de decks de Yu-Gi-Oh! escrito em Rust. Você aponta para um arquivo
-`.ydk` (EDOPro/YGOPro), cola a exportação do YGOPRODeck — a lista de
-cartas ou o JSON do Tabletop Simulator — e ele responde as perguntas que o
-jogador
+Analisador de decks de Yu-Gi-Oh! escrito em Rust. Você aponta para um `.ydk`
+(EDOPro/YGOPro) ou cola a exportação do YGOPRODeck — a lista de cartas ou o
+JSON do Tabletop Simulator — e ele responde as perguntas que o jogador
 realmente faz antes de um torneio: **quantas das minhas mãos abrem com um
 starter? com que frequência eu compro carta morta? essa proporção de 3x/2x/1x
 está certa?**
+
+**[Abrir o analisador](https://natanmkz.github.io/analisador-deck/)** — roda
+inteiro no navegador, sem backend: cole um `.ydk` ou a exportação do
+YGOPRODeck e a simulação acontece na sua máquina.
+
+[![CI](https://github.com/NatanMkz/analisador-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/NatanMkz/analisador-deck/actions/workflows/ci.yml)
+[![Pages](https://github.com/NatanMkz/analisador-deck/actions/workflows/pages.yml/badge.svg)](https://github.com/NatanMkz/analisador-deck/actions/workflows/pages.yml)
 
 É um projeto de portfólio, feito para ser lido. A aposta técnica dele é uma só:
 toda a matemática e toda a análise vivem num núcleo sem I/O, que compila tanto
@@ -285,7 +291,7 @@ Precisa de Rust estável (edição 2024, MSRV 1.85). `rust-toolchain.toml` já
 cuida da versão.
 
 ```bash
-git clone https://github.com/natanmartins/analisador-deck
+git clone https://github.com/NatanMkz/analisador-deck
 cd analisador-deck
 cargo build --release
 ```
@@ -400,9 +406,8 @@ Nibiru é medida por proxy.
    ligado; estes dois continuam testados no núcleo e sem interface.
 2. Override manual da classificação por arquivo, com os acertos virando teste
    de regressão.
-3. Publicar o site estático no GitHub Pages.
-4. Minerar listas de torneio para inferir sinergia por co-ocorrência.
-5. Suporte a Master Duel e a formatos antigos (banlists separadas).
+3. Minerar listas de torneio para inferir sinergia por co-ocorrência.
+4. Suporte a Master Duel e a formatos antigos (banlists separadas).
 
 ---
 
