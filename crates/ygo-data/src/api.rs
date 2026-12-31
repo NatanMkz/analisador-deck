@@ -69,6 +69,23 @@ impl ApiCard {
         ids
     }
 
+    /// O passcode da impressao original.
+    ///
+    /// Nao da para usar o campo `id` da resposta: o YGOPRODeck devolve o
+    /// registro de uma arte ou de outra dependendo da consulta. A mesma
+    /// Ghost Ogre & Snow Rabbit vem como 59438930 numa busca por nome isolada
+    /// e como 59438931 (arte alternativa) quando o nome vai num lote. E
+    /// `card_images` nao vem ordenado, entao nem o primeiro elemento serve.
+    ///
+    /// O menor passcode e o da impressao original, porque as artes
+    /// alternativas recebem numeracao posterior. Numa consulta por `id` a
+    /// propria API ja filtra `card_images` para a arte pedida, entao o menor
+    /// continua sendo o passcode que o usuario escreveu — a escolha dele e
+    /// preservada.
+    pub fn canonical_id(&self) -> u32 {
+        self.all_ids().into_iter().min().unwrap_or(self.id)
+    }
+
     fn supertype(&self) -> Supertype {
         let t = self.card_type.to_lowercase();
         if t.contains("spell") {
@@ -139,7 +156,7 @@ impl ApiCard {
     /// Traduz para o modelo do nucleo.
     pub fn to_card(&self) -> Card {
         Card {
-            id: self.id,
+            id: self.canonical_id(),
             name: self.name.clone(),
             supertype: self.supertype(),
             frame: self.frame(),
@@ -256,5 +273,53 @@ mod tests {
         assert_eq!(c.name, "Dark Magician");
         assert_eq!(c.frame, Frame::Normal);
         assert_eq!(r.data[0].all_ids(), vec![36996508, 46986414]);
+    }
+}
+
+#[cfg(test)]
+mod tests_canonico {
+    use super::*;
+
+    fn com_imagens(id: u32, imagens: &[u32]) -> ApiCard {
+        ApiCard {
+            id,
+            name: "Ghost Ogre & Snow Rabbit".into(),
+            card_type: "Effect Monster".into(),
+            desc: String::new(),
+            archetype: None,
+            attribute: Some("LIGHT".into()),
+            race: Some("Psychic".into()),
+            level: Some(3),
+            linkval: None,
+            atk: Some(0),
+            def: Some(1800),
+            banlist_info: None,
+            card_images: imagens.iter().map(|&id| CardImage { id }).collect(),
+        }
+    }
+
+    /// Caso real: no lote a API devolveu `id: 59438931` com as imagens fora de
+    /// ordem. Usar `id` ou a primeira imagem daria o passcode da arte
+    /// alternativa, e o mesmo deck importado por nome e por passcode sairia
+    /// diferente.
+    #[test]
+    fn id_do_lote_nao_vence_o_menor_passcode() {
+        let c = com_imagens(59_438_931, &[59_438_931, 59_438_930]);
+        assert_eq!(c.canonical_id(), 59_438_930);
+        assert_eq!(c.to_card().id, 59_438_930);
+    }
+
+    #[test]
+    fn consulta_por_id_preserva_a_arte_pedida() {
+        // A API filtra `card_images` para a arte consultada, entao pedir a
+        // arte alternativa de proposito continua devolvendo ela.
+        let c = com_imagens(59_438_931, &[59_438_931]);
+        assert_eq!(c.canonical_id(), 59_438_931);
+    }
+
+    #[test]
+    fn carta_sem_arte_alternativa_fica_como_esta() {
+        let c = com_imagens(27_204_311, &[27_204_311]);
+        assert_eq!(c.canonical_id(), 27_204_311);
     }
 }

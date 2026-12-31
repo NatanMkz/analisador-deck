@@ -1,16 +1,22 @@
 <script lang="ts">
   import { analyzer } from './lib/analyzer'
-  import { fetchCards } from './lib/api'
+  import { fetchCards, fetchCardsByName } from './lib/api'
   import { ROLE_COLOR, ROLE_LABEL, pct } from './lib/roles'
-  import type { DeckAnalysis } from '../pkg/ygo_wasm'
+  import type { Card, DeckAnalysis, Deck, ImportNote } from '../pkg/ygo_wasm'
 
-  let ydk = $state('')
+  let entrada = $state('')
   let iteracoes = $state(100_000)
   let analise = $state<DeckAnalysis | null>(null)
   let mao = $state<{ id: number; nome: string }[]>([])
   let carregando = $state(false)
   let erro = $state<string | null>(null)
   let duracao = $state(0)
+
+  /** O deck ja resolvido, para nao reinterpretar o texto a cada mao sorteada. */
+  let deck = $state<Deck | null>(null)
+  /** De qual formato veio, e o que a importacao decidiu sozinha. */
+  let origem = $state<string | null>(null)
+  let notas = $state<ImportNote[]>([])
 
   /** Nome por passcode, para traduzir a mao e as classificacoes. */
   let nomes = $state(new Map<number, string>())
@@ -24,20 +30,57 @@
     (analise?.classifications ?? []).filter((c) => c.confidence < 0.6).slice(0, 10),
   )
 
+  /**
+   * Observacoes que mudam o resultado merecem destaque; as demais sao
+   * informativas. Carta que nao existe e zona que nao deu para separar
+   * alteram a analise, entao nao podem passar como rodape discreto.
+   */
+  const notasGraves = $derived(
+    notas.filter((n) =>
+      ['name_not_found', 'id_not_found', 'side_indistinguishable'].includes(n.kind),
+    ),
+  )
+  const notasLeves = $derived(notas.filter((n) => !notasGraves.includes(n)))
+
+  /**
+   * Interpreta o texto colado e busca as cartas.
+   *
+   * Sao duas buscas porque os formatos citam as cartas de formas diferentes:
+   * o .ydk e o JSON do Tabletop trazem passcodes, a lista textual traz nomes.
+   */
+  async function importar(texto: string): Promise<Card[]> {
+    const info = await analyzer.inspect(texto)
+    origem = info.label
+
+    const porId = info.ids.length ? await fetchCards(info.ids) : { cards: [] }
+    const porNome = info.names.length
+      ? await fetchCardsByName(info.names)
+      : { cards: [] }
+
+    const cards = [...porId.cards, ...porNome.cards]
+    const resultado = await analyzer.import(texto, cards)
+
+    deck = resultado.deck
+    notas = resultado.notes
+    return cards
+  }
+
   async function analisar() {
-    if (!ydk.trim()) return
+    if (!entrada.trim()) return
     carregando = true
     erro = null
+    analise = null
     const inicio = performance.now()
 
     try {
-      const deck = await analyzer.parse(ydk)
-      const ids = [...deck.main, ...deck.extra, ...deck.side]
-
-      const { cards } = await fetchCards(ids)
+      const cards = await importar(entrada)
       nomes = new Map(cards.map((c) => [c.id, c.name]))
 
-      analise = await analyzer.analyze(deck, cards, iteracoes)
+      if (!deck) throw new Error('nao consegui montar o deck')
+      // `$state.snapshot` e obrigatorio aqui: `deck` e um Proxy reativo do
+      // Svelte 5, e Proxy nao sobrevive ao structured clone do postMessage.
+      // Sem isto o worker recusa a mensagem com "could not be cloned".
+      analise = await analyzer.analyze($state.snapshot(deck), cards, iteracoes)
       duracao = Math.round(performance.now() - inicio)
       await sortearMao()
     } catch (e) {
@@ -49,14 +92,15 @@
   }
 
   async function sortearMao() {
-    const deck = await analyzer.parse(ydk)
-    const ids = await analyzer.hand(deck.main, 5, Math.floor(Math.random() * 2 ** 32))
+    if (!deck) return
+    const main = $state.snapshot(deck).main
+    const ids = await analyzer.hand(main, 5, Math.floor(Math.random() * 2 ** 32))
     mao = ids.map((id) => ({ id, nome: nomes.get(id) ?? `<${id}>` }))
   }
 
   async function carregarExemplo() {
     const r = await fetch('./blue-eyes.ydk')
-    ydk = await r.text()
+    entrada = await r.text()
     await analisar()
   }
 
@@ -65,7 +109,7 @@
     const arquivo = e.dataTransfer?.files[0]
     if (!arquivo) return
     arquivo.text().then((t) => {
-      ydk = t
+      entrada = t
     })
   }
 </script>
@@ -86,16 +130,16 @@
     aria-label="Entrada do deck"
   >
     <textarea
-      bind:value={ydk}
+      bind:value={entrada}
       rows="7"
-      placeholder="Cole aqui o conteúdo do .ydk, ou arraste o arquivo para esta área"
+      placeholder="Cole um .ydk, o JSON do Tabletop Simulator ou a lista de cartas do YGOPRODeck — ou arraste o arquivo para esta área"
       class="w-full resize-y rounded border border-[var(--color-borda)] bg-[var(--color-fundo)] p-3 font-mono text-sm outline-none focus:border-[var(--color-extender)]"
     ></textarea>
 
     <div class="mt-3 flex flex-wrap items-center gap-3">
       <button
         onclick={analisar}
-        disabled={carregando || !ydk.trim()}
+        disabled={carregando || !entrada.trim()}
         class="rounded bg-[var(--color-starter)] px-4 py-2 font-medium text-black disabled:opacity-40"
       >
         {carregando ? 'Analisando…' : 'Analisar'}
@@ -125,6 +169,44 @@
       <p class="mt-3 rounded border border-[var(--color-garnet)] p-2 text-sm text-[var(--color-garnet)]">
         {erro}
       </p>
+    {/if}
+
+    {#if origem && notas.length > 0}
+      <div class="mt-3 space-y-2 text-sm">
+        <!--
+          Graves primeiro: carta que nao resolveu e zona que nao deu para
+          separar mudam os numeros da analise. Esconder isso num rodape faria
+          o site mentir com cara de precisao.
+        -->
+        {#if notasGraves.length > 0}
+          <div class="rounded border border-[var(--color-garnet)] p-3">
+            <p class="mb-1 font-medium text-[var(--color-garnet)]">
+              Lido como {origem} — confira antes de tirar conclusões
+            </p>
+            <ul class="list-disc space-y-1 pl-5 text-[var(--color-apagado)]">
+              {#each notasGraves as n (n.kind + n.message)}
+                <li>{n.message}</li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+
+        {#if notasLeves.length > 0}
+          <div class="rounded border border-[var(--color-borda)] p-3">
+            <!-- Sem repetir o cabecalho quando a caixa grave ja o deu. -->
+            <p class="mb-1 font-medium">
+              {notasGraves.length > 0 ? 'Também:' : `Lido como ${origem}`}
+            </p>
+            <ul class="list-disc space-y-1 pl-5 text-[var(--color-apagado)]">
+              {#each notasLeves as n (n.kind + n.message)}
+                <li>{n.message}</li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+      </div>
+    {:else if origem && analise}
+      <p class="mt-3 text-sm text-[var(--color-apagado)]">Lido como {origem}.</p>
     {/if}
   </section>
 

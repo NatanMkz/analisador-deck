@@ -729,6 +729,119 @@ pub fn hypergeometric(population: u32, copies: u32, draws: u32) -> Result<Ts<Dra
 // O que NAO da para testar aqui e a travessia da fronteira JS: isso exigiria
 // `wasm-bindgen-test` e um browser ou Node.
 
+// --- importacao de decklists de terceiros ---
+
+/// O que a importacao precisa que o JS busque antes de resolver.
+///
+/// A etapa existe porque o nucleo nao faz I/O: quem busca as cartas e o JS,
+/// e ele so sabe o que buscar depois que o texto foi interpretado.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportInfo {
+    /// "ydk", "tabletop_json" ou "text_list".
+    pub format: String,
+    /// Descricao do formato, pronta para exibir.
+    pub label: String,
+    /// Passcodes citados.
+    pub ids: Vec<u32>,
+    /// Nomes citados, que precisam ser buscados por nome.
+    pub names: Vec<String>,
+    /// Total de cartas, contando copias.
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRequest {
+    pub text: String,
+    pub cards: Vec<Card>,
+}
+
+/// Uma observacao da importacao.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportNote {
+    /// Tipo da observacao, para a interface decidir o destaque.
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOutcome {
+    pub deck: Deck,
+    pub format: String,
+    pub label: String,
+    pub notes: Vec<ImportNote>,
+}
+
+fn rotulo_do_formato(f: ygo_core::import::Format) -> (String, String) {
+    let slug = match f {
+        ygo_core::import::Format::Ydk => "ydk",
+        ygo_core::import::Format::TabletopJson => "tabletop_json",
+        ygo_core::import::Format::TextList => "text_list",
+    };
+    (slug.to_string(), f.label().to_string())
+}
+
+fn nota_para_wasm(n: &ygo_core::import::Note) -> ImportNote {
+    use ygo_core::import::Note as N;
+    let kind = match n {
+        N::SectionsIgnored { .. } => "sections_ignored",
+        N::SideIndistinguishable { .. } => "side_indistinguishable",
+        N::NameNotFound { .. } => "name_not_found",
+        N::IdNotFound { .. } => "id_not_found",
+        N::ZoneCorrected { .. } => "zone_corrected",
+    };
+    ImportNote {
+        kind: kind.to_string(),
+        message: n.message(),
+    }
+}
+
+/// Interpreta a decklist e diz o que precisa ser buscado.
+///
+/// Aceita `.ydk`, o JSON do Tabletop Simulator e a lista textual do
+/// YGOPRODeck; o formato e detectado pelo conteudo.
+#[wasm_bindgen(js_name = inspectImport)]
+pub fn inspect_import(text: &str) -> Result<Ts<ImportInfo>, JsError> {
+    let imp = ygo_core::import::parse(text).ok_or_else(|| {
+        JsError::new(
+            "nao reconheci o formato. Cole um .ydk, o JSON do Tabletop Simulator \
+             ou a lista textual do YGOPRODeck.",
+        )
+    })?;
+    let (format, label) = rotulo_do_formato(imp.format);
+    Ok(ImportInfo {
+        format,
+        label,
+        ids: ygo_core::import::ids(&imp),
+        names: ygo_core::import::names(&imp),
+        total: imp.total() as u32,
+    }
+    .into_ts()?)
+}
+
+/// Resolve a decklist contra as cartas que o JS buscou.
+#[wasm_bindgen(js_name = importDeck)]
+pub fn import_deck(request: Ts<ImportRequest>) -> Result<Ts<ImportOutcome>, JsError> {
+    let req = request.to_rust()?;
+    let imp = ygo_core::import::parse(&req.text)
+        .ok_or_else(|| JsError::new("nao reconheci o formato da decklist"))?;
+
+    let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
+    let resolvido = ygo_core::import::resolve(&imp, &db);
+
+    let (format, label) = rotulo_do_formato(resolvido.format);
+    Ok(ImportOutcome {
+        deck: resolvido.deck.into(),
+        format,
+        label,
+        notes: resolvido.notes.iter().map(nota_para_wasm).collect(),
+    }
+    .into_ts()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

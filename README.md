@@ -1,7 +1,9 @@
 # analisador-deck
 
 Analisador de decks de Yu-Gi-Oh! escrito em Rust. Você aponta para um arquivo
-`.ydk` (o formato do EDOPro/YGOPro) e ele responde as perguntas que o jogador
+`.ydk` (EDOPro/YGOPro), cola a exportação do YGOPRODeck — a lista de
+cartas ou o JSON do Tabletop Simulator — e ele responde as perguntas que o
+jogador
 realmente faz antes de um torneio: **quantas das minhas mãos abrem com um
 starter? com que frequência eu compro carta morta? essa proporção de 3x/2x/1x
 está certa?**
@@ -97,6 +99,51 @@ bom sinal que ele apareça sozinho a partir da fórmula.
 > campo minado de code page. O README, não.
 
 ---
+
+## De onde vem a decklist
+
+Os três formatos são aceitos em qualquer comando, e o formato é detectado pelo
+conteúdo — não pela extensão:
+
+```bash
+cargo run -p ygo-cli -- import lista-do-ygoprodeck.txt -o deck.ydk
+cargo run -p ygo-cli -- analyze exportado-do-tabletop.json
+```
+
+O detalhe que custa caro é que **os três sabem coisas diferentes sobre em que
+zona cada carta está**, e tratá-los como equivalentes produz deck errado em
+silêncio:
+
+| Formato | Identifica a carta por | Zonas |
+| --- | --- | --- |
+| `.ydk` | passcode | informa e acerta |
+| Lista textual do YGOPRODeck | nome | informa e **erra** |
+| JSON do Tabletop Simulator | passcode | não informa |
+
+A lista textual erra de verdade, não em tese. Numa exportação real do
+YGOPRODeck as 71 cartas saíram todas sob `== MONSTER CARDS (71 cards) ==`, com
+`SPELL`, `TRAP` e `EXTRA DECK` zerados — havendo Terraforming e Chaos Angel na
+lista. Por isso os cabeçalhos são conferidos contra a base e descartados quando
+mentem: as zonas são refeitas pela moldura de cada carta, e o usuário é avisado.
+
+O que **não** dá para resolver é separar main de side quando a origem não
+marcou a seção. Não há heurística honesta: são passcodes soltos na mesma lista.
+A importação põe tudo no main e diz isso em voz alta, em vez de chutar.
+
+### O passcode canônico
+
+O campo `id` da resposta do YGOPRODeck não serve como identidade da carta: a
+API devolve o registro de uma arte ou de outra conforme a consulta. Ghost Ogre
+& Snow Rabbit vem como `59438930` numa busca por nome isolada e como
+`59438931` (arte alternativa) quando o nome vai num lote — e `card_images` nem
+vem ordenado.
+
+Isso foi descoberto importando o mesmo deck pelos dois formatos e comparando o
+resultado: deveriam ser idênticos, e não eram. A identidade usada é o **menor**
+passcode entre todas as artes, porque arte alternativa recebe numeração
+posterior à da impressão original. Numa consulta por `id` a própria API já
+filtra as artes, então quem escreveu um passcode específico no `.ydk` continua
+com ele.
 
 ## Arquitetura, e por que ela é assim
 
@@ -255,10 +302,14 @@ cargo build -p ygo-wasm --target wasm32-unknown-unknown
 
 Tudo abaixo tem teste e foi verificado rodando, não só compilando.
 
-**Núcleo (`ygo-core`), 221 testes:**
+**Núcleo (`ygo-core`), 248 testes:**
 
 - Parser e serializador de `.ydk`, ida e volta preservando o deck, erro com
   número da linha, tolerância a CRLF e comentários.
+- Importação de decklist nos três formatos com detecção automática, incluindo a
+  reclassificação de zonas quando os cabeçalhos da origem contradizem a base.
+  O `.ydk` e o JSON do Tabletop Simulator do mesmo deck produzem saídas
+  idênticas byte a byte — há verificação cruzada com um deck real.
 - Hipergeométrica completa: `exactly`, `at_least`, `at_most`, esperança.
 - Monte Carlo sobre a AST de condições, paralelo e determinístico por semente,
   com intervalo de confiança. Há teste conferindo a convergência para o valor
@@ -274,7 +325,7 @@ Tudo abaixo tem teste e foi verificado rodando, não só compilando.
 - `diff`: comparação entre listas e validação de legalidade com relatório
   completo, em vez de parar no primeiro erro.
 
-**Dados (`ygo-data`), 14 testes:** cliente da YGOPRODeck com cache em disco,
+**Dados (`ygo-data`), 17 testes:** cliente da YGOPRODeck com cache em disco,
 modo offline, resolução de artes alternativas e degradação graciosa quando o
 cache está corrompido.
 

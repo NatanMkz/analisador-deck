@@ -36,6 +36,7 @@ pub mod dsl;
 pub mod error;
 pub mod graph;
 pub mod hypergeom;
+pub mod import;
 pub mod optimizer;
 pub mod rng;
 pub mod simulation;

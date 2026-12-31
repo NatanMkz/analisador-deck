@@ -7,7 +7,11 @@
     "skipLibCheck": true,
 
     /* Bundler mode */
-    "module": "nodenext",
+    // `preserve` + `bundler` porque quem le este arquivo e o Vite, nao o Node.
+    // Com `nodenext` o TS resolve vite-plugin-wasm pela entrada CommonJS, cujo
+    // export nao e chamavel, e acusa erro num import que funciona no build.
+    "module": "preserve",
+    "moduleResolution": "bundler",
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",

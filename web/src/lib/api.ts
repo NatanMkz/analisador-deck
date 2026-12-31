@@ -12,7 +12,14 @@ const BASE = 'https://db.ygoprodeck.com/api/v7/cardinfo.php'
 /** Quantos passcodes por requisicao; lotes moderados evitam URLs gigantes. */
 const BATCH = 100
 
-const CACHE_KEY = 'ygo-cards-v1'
+/**
+ * A versao no nome invalida o cache quando a interpretacao muda.
+ *
+ * Foi para v2 porque ate entao o passcode guardado era o campo `id` da
+ * resposta, que varia com a consulta; agora e o canonico. Sem trocar a
+ * chave, quem ja tivesse usado o site continuaria com os ids antigos.
+ */
+const CACHE_KEY = 'ygo-cards-v2'
 
 /**
  * A carta vem do pacote gerado pelo wasm-pack, nao redeclarada aqui.
@@ -89,9 +96,30 @@ function attributeOf(raw?: string): Attribute | undefined {
   return ATTRIBUTES.find((a) => a === up)
 }
 
+/**
+ * O passcode da impressao original.
+ *
+ * O campo `id` da resposta nao serve: o YGOPRODeck devolve o registro de uma
+ * arte ou de outra conforme a consulta — Ghost Ogre & Snow Rabbit vem como
+ * 59438930 sozinha e como 59438931 quando o nome vai num lote — e
+ * `card_images` nao vem ordenado. O menor passcode e o da impressao original,
+ * porque arte alternativa recebe numeracao posterior.
+ *
+ * Esta funcao espelha `ApiCard::canonical_id` no Rust de proposito: se as
+ * duas divergirem, o mesmo deck sai com passcodes diferentes no site e no CLI.
+ */
+function canonicalId(c: ApiCard): number {
+  return Math.min(c.id, ...(c.card_images ?? []).map((i) => i.id))
+}
+
+/** Todos os passcodes de uma carta, inclusive artes alternativas. */
+function allIds(c: ApiCard): Set<number> {
+  return new Set([c.id, ...(c.card_images ?? []).map((i) => i.id)])
+}
+
 function toCard(c: ApiCard): Card {
   return {
-    id: c.id,
+    id: canonicalId(c),
     name: c.name,
     supertype: supertypeOf(c.type),
     frame: frameOf(c.type),
@@ -152,7 +180,7 @@ export async function fetchCards(
       const card = toCard(apiCard)
       // Indexa sob todos os passcodes conhecidos: arte alternativa tem id
       // proprio, e decklists costumam referenciar justamente a alternativa.
-      const todos = new Set([apiCard.id, ...(apiCard.card_images ?? []).map((i) => i.id)])
+      const todos = allIds(apiCard)
       for (const id of todos) cache.set(id, card)
     }
   }
@@ -163,4 +191,72 @@ export async function fetchCards(
     cards: unique.map((id) => cache.get(id)).filter((c): c is Card => c !== undefined),
     unknown: unique.filter((id) => !cache.has(id)),
   }
+}
+
+/** Quantos nomes por requisicao: nome e longo, a URL precisa caber. */
+const NAME_BATCH = 25
+
+/**
+ * Busca cartas pelo nome exato, em lote.
+ *
+ * Caminho usado pela importacao de lista textual, onde so existe o nome. Um
+ * nome inexistente nao derruba o lote: a API devolve os validos e omite o
+ * resto, entao o que faltou aparece em `unknown`.
+ */
+export async function fetchCardsByName(
+  names: string[],
+): Promise<{ cards: Card[]; unknown: string[] }> {
+  const cache = loadCache()
+  const unique = [...new Set(names)]
+
+  // O cache e indexado por passcode; o indice por nome e remontado aqui.
+  const porNome = new Map<string, Card>()
+  for (const c of cache.values()) {
+    const chave = normalizeName(c.name)
+    const atual = porNome.get(chave)
+    // Fica com o menor passcode, pelo mesmo motivo de `canonicalId`.
+    if (!atual || c.id < atual.id) porNome.set(chave, c)
+  }
+
+  const missing = unique.filter((n) => !porNome.has(normalizeName(n)))
+
+  for (let i = 0; i < missing.length; i += NAME_BATCH) {
+    const lote = missing.slice(i, i + NAME_BATCH)
+    const resp = await fetch(`${BASE}?name=${encodeURIComponent(lote.join('|'))}`)
+
+    if (resp.status === 400) continue
+    if (!resp.ok) throw new Error(`A API respondeu com status ${resp.status}`)
+
+    const body: { data?: ApiCard[] } = await resp.json()
+    for (const apiCard of body.data ?? []) {
+      const card = toCard(apiCard)
+      porNome.set(normalizeName(card.name), card)
+      for (const id of allIds(apiCard)) cache.set(id, card)
+    }
+  }
+
+  saveCache(cache)
+
+  return {
+    cards: unique
+      .map((n) => porNome.get(normalizeName(n)))
+      .filter((c): c is Card => c !== undefined),
+    unknown: unique.filter((n) => !porNome.has(normalizeName(n))),
+  }
+}
+
+/**
+ * Normaliza o nome para comparacao: aspas e tracos tipograficos viram ASCII,
+ * espacos repetidos colapsam, caixa baixa.
+ *
+ * Espelha `normalize_name` no Rust; as duas precisam concordar.
+ */
+function normalizeName(name: string): string {
+  return name
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
 }

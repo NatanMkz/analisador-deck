@@ -14,11 +14,21 @@ import * as Comlink from 'comlink'
 import init, {
   analyzeDeck,
   hypergeometric,
+  importDeck,
+  inspectImport,
   parseYdk,
   sampleHand,
   version,
 } from '../../pkg/ygo_wasm'
-import type { AnalyzeRequest, Card, Deck, DeckAnalysis, DrawOdds } from '../../pkg/ygo_wasm'
+import type {
+  AnalyzeRequest,
+  Card,
+  Deck,
+  DeckAnalysis,
+  DrawOdds,
+  ImportInfo,
+  ImportOutcome,
+} from '../../pkg/ygo_wasm'
 
 let pronto: Promise<unknown> | null = null
 
@@ -39,6 +49,23 @@ const api = {
     return parseYdk(ydk)
   },
 
+
+  /**
+   * Interpreta uma decklist em qualquer formato e diz o que buscar.
+   *
+   * Aceita .ydk, o JSON do Tabletop Simulator e a lista textual do
+   * YGOPRODeck; o formato e detectado pelo conteudo.
+   */
+  async inspect(text: string): Promise<ImportInfo> {
+    await garantirInit()
+    return inspectImport(text)
+  },
+
+  /** Resolve a decklist contra as cartas ja buscadas. */
+  async import(text: string, cards: Card[]): Promise<ImportOutcome> {
+    await garantirInit()
+    return importDeck({ text, cards })
+  },
   async analyze(deck: Deck, cards: Card[], iterations: number): Promise<DeckAnalysis> {
     await garantirInit()
     const req: AnalyzeRequest = { deck, cards, iterations }

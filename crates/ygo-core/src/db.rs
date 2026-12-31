@@ -11,6 +11,10 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CardDb {
     cards: HashMap<CardId, Card>,
+    /// Indice por nome normalizado. Existe porque a importacao por lista
+    /// textual so tem o nome, e varrer todas as cartas a cada busca seria
+    /// quadratico num deck de 60.
+    by_name: HashMap<String, CardId>,
 }
 
 impl CardDb {
@@ -19,7 +23,19 @@ impl CardDb {
     }
 
     pub fn insert(&mut self, card: Card) {
+        self.by_name.insert(normalize_name(&card.name), card.id);
         self.cards.insert(card.id, card);
+    }
+
+    /// Busca pelo nome, ignorando caixa, acentuacao tipografica e
+    /// espacos repetidos.
+    ///
+    /// O texto exportado pelo YGOPRODeck usa aspas e tracos tipograficos
+    /// em parte do acervo (`Maxx \"C\"`, `Assault Blackwing - ...`), e
+    /// comparar byte a byte falharia em silencio nessas cartas.
+    pub fn get_by_name(&self, name: &str) -> Option<&Card> {
+        let id = self.by_name.get(&normalize_name(name))?;
+        self.cards.get(id)
     }
 
     pub fn get(&self, id: CardId) -> Option<&Card> {
@@ -56,10 +72,36 @@ impl CardDb {
 
 impl FromIterator<Card> for CardDb {
     fn from_iter<I: IntoIterator<Item = Card>>(iter: I) -> Self {
-        Self {
-            cards: iter.into_iter().map(|c| (c.id, c)).collect(),
+        // Passa por `insert` para o indice de nomes ser montado junto.
+        let mut db = Self::default();
+        for card in iter {
+            db.insert(card);
         }
+        db
     }
+}
+
+/// Normaliza um nome de carta para comparacao.
+///
+/// Converte aspas e tracos tipograficos para ASCII, colapsa espacos e baixa a
+/// caixa. Isso e o bastante para casar o que o YGOPRODeck exporta com o que a
+/// API devolve, sem precisar de normalizacao Unicode completa.
+pub fn normalize_name(name: &str) -> String {
+    let trocado: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{02BC}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{00A0}' => ' ',
+            outro => outro,
+        })
+        .collect();
+    trocado
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 #[cfg(test)]

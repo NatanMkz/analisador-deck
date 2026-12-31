@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ygo_core::card::{Card, CardId};
-use ygo_core::db::CardDb;
+use ygo_core::db::{CardDb, normalize_name};
+use ygo_core::import::Import;
 
 use crate::api::ApiResponse;
 
@@ -22,6 +23,13 @@ const DEFAULT_BASE_URL: &str = "https://db.ygoprodeck.com/api/v7/cardinfo.php";
 /// A API aceita listas longas, mas lotes moderados evitam URLs gigantes e
 /// respeitam o limite de uso do servico.
 const BATCH: usize = 100;
+
+/// Quantos nomes por requisicao.
+///
+/// Bem menor que o lote de passcodes porque nome e longo: 25 nomes com
+/// percent-encoding ficam numa URL confortavel, e a API aceita vario(s)
+/// separados por `|`.
+const NAME_BATCH: usize = 25;
 
 #[derive(Debug, Error)]
 pub enum DataError {
@@ -131,23 +139,118 @@ impl Client {
     ///
     /// Um 400 aqui normalmente significa que nenhum dos ids existe, o que nao e
     /// erro fatal: o chamador trata como carta desconhecida.
+    /// Garante que as cartas citadas numa importacao estejam disponiveis,
+    /// resolvendo tanto passcodes quanto nomes.
+    ///
+    /// E o caminho da lista textual: ali so existe o nome, e a zona de cada
+    /// carta so pode ser decidida depois de conhecer a moldura.
+    pub fn ensure_for_import(&self, import: &Import) -> Result<(CardDb, usize)> {
+        let ids = ygo_core::import::ids(import);
+        let nomes = ygo_core::import::names(import);
+
+        let (por_id, baixadas_id) = self.ensure_cards(&ids)?;
+        let (por_nome, baixadas_nome) = self.ensure_by_names(&nomes)?;
+
+        // Junta as duas bases numa so; `insert` refaz o indice de nomes.
+        let mut db = CardDb::new();
+        for c in por_id.iter().chain(por_nome.iter()) {
+            db.insert(c.clone());
+        }
+        Ok((db, baixadas_id + baixadas_nome))
+    }
+
+    /// Busca cartas pelo nome exato, em lote.
+    ///
+    /// Um nome inexistente nao derruba o lote: a API devolve os validos e
+    /// omite o resto. Quem chamou descobre o que faltou pela base devolvida,
+    /// que simplesmente nao tera aquela carta.
+    pub fn ensure_by_names(&self, nomes: &[String]) -> Result<(CardDb, usize)> {
+        let mut cache = self.read_cache()?;
+
+        // O cache guarda a mesma carta sob cada arte alternativa, e entradas
+        // escritas por consultas diferentes podem discordar no campo `id`.
+        // Iterar um HashMap deixaria o passcode escolhido a merce da ordem de
+        // iteracao: o mesmo deck importado duas vezes poderia sair com
+        // passcodes diferentes, e um `diff` acusaria troca de carta que nunca
+        // houve. Ficar com o menor resolve as duas coisas de uma vez, porque e
+        // deterministico e porque a arte alternativa recebe passcode posterior
+        // ao da impressao original.
+        let mut por_nome: HashMap<String, CardId> = HashMap::new();
+        for c in cache.cards.values() {
+            por_nome
+                .entry(normalize_name(&c.name))
+                .and_modify(|atual| *atual = (*atual).min(c.id))
+                .or_insert(c.id);
+        }
+
+        let faltando: Vec<&String> = nomes
+            .iter()
+            .filter(|n| !por_nome.contains_key(&normalize_name(n)))
+            .collect();
+
+        let mut baixadas = 0;
+        if !faltando.is_empty() && !self.offline {
+            for lote in faltando.chunks(NAME_BATCH) {
+                let juntos: Vec<&str> = lote.iter().map(|s| s.as_str()).collect();
+                let resposta = self.fetch_by_name(&juntos)?;
+                for api_card in &resposta.data {
+                    let card = api_card.to_card();
+                    por_nome.insert(normalize_name(&card.name), card.id);
+                    for id in api_card.all_ids() {
+                        cache.cards.insert(id, card.clone());
+                    }
+                    baixadas += 1;
+                }
+            }
+            self.write_cache(&cache)?;
+        }
+
+        let mut db = CardDb::new();
+        for n in nomes {
+            if let Some(id) = por_nome.get(&normalize_name(n))
+                && let Some(c) = cache.cards.get(id)
+            {
+                db.insert(c.clone());
+            }
+        }
+        Ok((db, baixadas))
+    }
+
+    /// Consulta por nome. A API aceita varios separados por `|`.
+    fn fetch_by_name(&self, nomes: &[&str]) -> Result<ApiResponse> {
+        let url = format!(
+            "{}?name={}",
+            self.base_url,
+            percent_encode(&nomes.join("|"))
+        );
+        self.request(&url)
+    }
+
     fn fetch(&self, ids: &[CardId]) -> Result<ApiResponse> {
         let lista = ids
             .iter()
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let url = format!("{}?id={}", self.base_url, lista);
+        self.request(&format!("{}?id={}", self.base_url, lista))
+    }
 
-        match ureq::get(&url).call() {
+    /// Faz a requisicao e interpreta a resposta.
+    ///
+    /// Um 400 vira lista vazia em vez de erro: a API responde assim quando
+    /// nenhum item do lote existe, e isso e resultado legitimo para quem
+    /// importa uma lista com uma carta desconhecida.
+    fn request(&self, url: &str) -> Result<ApiResponse> {
+        match ureq::get(url).call() {
             Ok(mut resp) => {
                 let body = resp
                     .body_mut()
                     .read_to_string()
                     .map_err(|e| DataError::Http(e.to_string()))?;
-                Ok(serde_json::from_str(&body)?)
+                // A API responde `{"error": "..."}` quando nao acha nada;
+                // desserializar com `data` opcional ja devolve lista vazia.
+                Ok(serde_json::from_str(body.trim())?)
             }
-            // A API devolve 400 quando nenhum id do lote existe.
             Err(ureq::Error::StatusCode(400)) => Ok(ApiResponse { data: vec![] }),
             Err(ureq::Error::StatusCode(code)) => Err(DataError::Status(code)),
             Err(e) => Err(DataError::Http(e.to_string())),
@@ -179,6 +282,25 @@ impl Client {
             source,
         })
     }
+}
+
+/// Percent-encoding do que vai na query string.
+///
+/// Escrito a mao para nao arrastar uma dependencia so por isso. Nomes de carta
+/// trazem espaco, `&`, aspas e virgula — `Ash Blossom & Joyous Spring`,
+/// `Maxx "C"`, `Diabell, Queen of the White Forest` — e sem escapar o `&`
+/// a API leria o resto do nome como outro parametro.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            outro => out.push_str(&format!("%{outro:02X}")),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
