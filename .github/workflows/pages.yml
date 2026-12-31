@@ -1,0 +1,90 @@
+name: Pages
+
+on:
+  push:
+    branches: [master]
+  # Permite republicar sem precisar de um commit novo.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Uma publicacao por vez, sem cancelar a que esta em andamento: interromper
+# um deploy pela metade deixaria o site num estado indefinido.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Mesma versao usada no desenvolvimento. Fixar evita que uma versao nova do
+  # wasm-pack mude o pacote gerado sem ninguem ter tocado no codigo.
+  WASM_PACK: 0.15.2
+
+jobs:
+  build:
+    name: Compila o site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache de dependencias
+        uses: Swatinem/rust-cache@v2
+
+      # Binario oficial em vez de `cargo install`: compilar o wasm-pack do
+      # zero levaria mais tempo que todo o resto deste job.
+      - name: Instalar wasm-pack
+        run: |
+          url="https://github.com/rustwasm/wasm-pack/releases/download/v${WASM_PACK}/wasm-pack-v${WASM_PACK}-x86_64-unknown-linux-musl.tar.gz"
+          curl -sSfL "$url" | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-pack'
+          wasm-pack --version
+
+      # `web/pkg` e artefato de build e nao esta no repositorio: sem este
+      # passo o `vite build` falha por nao achar os tipos gerados.
+      - name: Gerar o pacote WASM
+        run: wasm-pack build crates/ygo-wasm --target web --out-dir ../../web/pkg --release
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Instalar dependencias do site
+        run: npm ci
+        working-directory: web
+
+      # Roda a checagem de tipos antes de publicar: o `tsc` nao olha dentro de
+      # arquivos .svelte, entao sem o svelte-check um erro de template so
+      # apareceria para quem abrisse o site.
+      - name: Checar tipos
+        run: npm run check
+        working-directory: web
+
+      - name: Compilar
+        run: npm run build
+        working-directory: web
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+  deploy:
+    name: Publica no Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
