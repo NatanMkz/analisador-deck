@@ -5,3 +5,6 @@ node_modules/
 dist/
 pkg/
 .DS_Store
+
+# Worktrees dos agentes
+.claude/
