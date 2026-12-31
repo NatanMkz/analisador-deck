@@ -1,0 +1,2 @@
+# Saida do wasm-pack: artefato de build, nasce do codigo e nao entra no git.
+pkg/

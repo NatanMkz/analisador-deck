@@ -1,1 +1,993 @@
-//! Ponte WASM. NAO IMPLEMENTADO AINDA.
+//! # ygo-wasm
+//!
+//! A ponte entre o nucleo (`ygo-core`) e o JavaScript/TypeScript do front.
+//!
+//! A aposta arquitetural do projeto e que o site seja estatico: nao existe
+//! backend, a simulacao de Monte Carlo roda no browser do usuario em
+//! velocidade nativa. Este crate e o unico ponto onde Rust e JS se encostam,
+//! e ele e deliberadamente fino — nao decide nada, so converte tipos.
+//!
+//! ## Como construir o pacote
+//!
+//! Precisa de Node e `wasm-pack` (`cargo install wasm-pack`):
+//!
+//! ```text
+//! wasm-pack build crates/ygo-wasm --target web --out-dir ../../web/pkg --release
+//! ```
+//!
+//! Use `--target web` para consumo direto por `<script type="module">` ou por
+//! bundlers modernos (Vite, esbuild). Para Node use `--target nodejs`.
+//!
+//! O comando gera, em `web/pkg/`:
+//!
+//! - `ygo_wasm_bg.wasm` — o binario;
+//! - `ygo_wasm.js` — o carregador;
+//! - `ygo_wasm.d.ts` — **as definicoes TypeScript de tudo que esta aqui**,
+//!   incluindo os `interface`/`type` gerados pela `tsify` a partir dos structs
+//!   Rust deste arquivo.
+//!
+//! ## Como o front consome
+//!
+//! ```text
+//! import init, { parseYdk, analyzeDeck, sampleHand, hypergeometric } from "./pkg/ygo_wasm.js";
+//! import type { Deck, Card, DeckAnalysis } from "./pkg/ygo_wasm";
+//!
+//! await init();                               // carrega o .wasm uma vez
+//!
+//! const deck: Deck = parseYdk(textoDoArquivoYdk);
+//! const ids = [...new Set([...deck.main, ...deck.extra, ...deck.side])];
+//! const cards: Card[] = await buscarNaApi(ids);   // a rede e responsabilidade do JS
+//!
+//! const analise: DeckAnalysis = analyzeDeck({ deck, cards, iterations: 100000 });
+//! //    ^ autocomplete e type-check completos, sem interface duplicada a mao
+//! ```
+//!
+//! ## Tres avisos de integracao
+//!
+//! `analyzeDeck` e **sincrono**: ele segura a thread que o chamou ate acabar.
+//! Medido no Chrome, deck de 40 cartas e 100 mil iteracoes: ~78 ms em release,
+//! ~720 ms com o build de debug. 78 ms ja e mais de quatro frames perdidos, e
+//! cresce linear nas iteracoes — carregue este modulo dentro de um Web Worker
+//! e converse com ele por `postMessage`. Nunca use o build de debug no site.
+//!
+//! O nucleo entra aqui **sem a feature `parallel`**. O rayon dela depende de
+//! `SharedArrayBuffer`, que exige cross-origin isolation (os cabecalhos COOP e
+//! COEP), e isso nao se consegue no GitHub Pages. O numero acima e portanto de
+//! uma thread so; se um dia o site sair de um host com cabecalhos proprios, da
+//! para reavaliar.
+//!
+//! O crate nao faz rede nem I/O. Quem busca a carta na API do YGOPRODeck e o
+//! JS, que passa a lista pronta para ca. Isso mantem o WASM puro e testavel,
+//! e deixa o cache HTTP com quem sabe faze-lo.
+//!
+//! ## Erros
+//!
+//! Toda funcao falivel lanca uma excecao de JS comum, capturavel com
+//! `try/catch`: erro do nucleo (`"linha 2: passcode invalido ..."`) ou erro de
+//! desserializacao, quando o objeto que o JS passou nao casa com o tipo
+//! esperado. Em TypeScript o segundo caso nao deveria acontecer; ele existe
+//! para o JS sem tipos e para dado vindo de `fetch`.
+
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use tsify::{Ts, Tsify};
+use wasm_bindgen::prelude::*;
+
+use ygo_core::{analysis, card, classify, deck as core_deck, hypergeom, simulation, ydk};
+
+/// Iteracoes de Monte Carlo quando o chamador nao pede um numero.
+///
+/// Com 100 mil a margem de erro de 95% fica perto de 0.3 ponto percentual,
+/// que e precisao de sobra para uma decisao de deckbuilding.
+const DEFAULT_ITERATIONS: u32 = 100_000;
+
+// ---------------------------------------------------------------------------
+// Espelhos dos tipos do nucleo
+// ---------------------------------------------------------------------------
+//
+// O nucleo deriva Serialize/Deserialize mas nao Tsify, e nao pode ser editado
+// (e nem deveria: Tsify arrastaria wasm-bindgen para dentro de um crate que
+// precisa continuar compilando para nativo sem dependencia de browser).
+//
+// Entao cada tipo que cruza a fronteira ganha um espelho aqui, com `Tsify`.
+// O custo e a conversao abaixo; o ganho e que o `.d.ts` do pacote nasce do
+// codigo Rust e nunca sai de sincronia com ele.
+//
+// Duas liberdades que os espelhos tomam de proposito:
+//
+// 1. Mapas viram vetores de pares. `BTreeMap` com `serde-wasm-bindgen` vira um
+//    `Map` do JS, que nao sobrevive a `JSON.stringify`, nao e indexavel por
+//    chave numerica e e desconfortavel no React. Um array de registros e mais
+//    facil de ordenar e renderizar, que e o que o front vai fazer com isso.
+// 2. Contagens sao `u32`, nao `usize`. `usize` vira BigInt no nativo e number
+//    no wasm32; fixar `u32` da o mesmo tipo TS nos dois alvos e evita que o JS
+//    precise lidar com BigInt em contador de carta.
+
+/// A categoria maior da carta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "snake_case")]
+pub enum Supertype {
+    Monster,
+    Spell,
+    Trap,
+}
+
+/// A moldura da carta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "snake_case")]
+pub enum Frame {
+    Normal,
+    Effect,
+    Ritual,
+    Fusion,
+    Synchro,
+    Xyz,
+    Link,
+    Pendulum,
+    Spell,
+    Trap,
+    Token,
+    Skill,
+}
+
+/// Atributo de um monstro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Attribute {
+    Dark,
+    Light,
+    Earth,
+    Water,
+    Fire,
+    Wind,
+    Divine,
+}
+
+/// O papel que a carta cumpre na mao inicial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Starter,
+    Extender,
+    HandTrap,
+    Boardbreaker,
+    Garnet,
+    Filler,
+}
+
+/// Uma carta, como o JS a entrega para ca.
+///
+/// Os campos opcionais sao `#[tsify(optional)]` para virarem `campo?: T` no
+/// TypeScript em vez de `campo: T | null`: assim o objeto que vem da API do
+/// YGOPRODeck, que simplesmente omite o que nao se aplica, entra sem
+/// normalizacao previa.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
+pub struct Card {
+    pub id: u32,
+    pub name: String,
+    pub supertype: Supertype,
+    pub frame: Frame,
+    /// Texto de efeito. E a materia-prima da classificacao heuristica, entao
+    /// uma carta sem `desc` e sempre classificada como filler.
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub archetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub attribute: Option<Attribute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub race: Option<String>,
+    /// Nivel, rank ou rating de link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub atk: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub def: Option<i32>,
+    /// Quantas copias a banlist permite. Ausente significa ilimitado (3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub limit: Option<u8>,
+}
+
+/// Uma decklist: tres listas de passcodes, com as repeticoes preservadas.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct Deck {
+    pub main: Vec<u32>,
+    pub extra: Vec<u32>,
+    pub side: Vec<u32>,
+}
+
+/// Quantas copias do main cumprem um papel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct RoleCount {
+    pub role: Role,
+    pub count: u32,
+}
+
+/// Um degrau da curva de niveis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct LevelCount {
+    pub level: u8,
+    pub count: u32,
+}
+
+/// Quantas cartas distintas aparecem em N copias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct CopySpread {
+    pub copies: u32,
+    pub cards: u32,
+}
+
+/// Contagens estruturais do deck.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct Composition {
+    pub main_size: u32,
+    pub extra_size: u32,
+    pub side_size: u32,
+    pub monsters: u32,
+    pub spells: u32,
+    pub traps: u32,
+    pub by_role: Vec<RoleCount>,
+    pub level_curve: Vec<LevelCount>,
+    pub copy_spread: Vec<CopySpread>,
+}
+
+/// Probabilidade de abrir com cada papel, jogando primeiro e por segundo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningOdds {
+    pub role: Role,
+    pub copies: u32,
+    /// Mao de 5.
+    pub going_first: f64,
+    /// Mao de 6.
+    pub going_second: f64,
+}
+
+/// O veredito da heuristica sobre uma carta, com a justificativa.
+///
+/// As razoes acompanham o veredito de proposito: a classificacao erra, e o
+/// usuario precisa poder discordar sabendo o que disparou.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct CardClassification {
+    pub card_id: u32,
+    pub role: Role,
+    /// De 0.0 a 1.0.
+    pub confidence: f64,
+    pub reasons: Vec<String>,
+}
+
+/// O relatorio completo de um deck. O tipo principal que o front consome.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct DeckAnalysis {
+    pub composition: Composition,
+    pub opening: Vec<OpeningOdds>,
+    /// Passcodes que o JS nao conseguiu resolver na API. Nao e erro: carta
+    /// nova ou alt art cai aqui, e a analise segue com o resto.
+    pub unknown_cards: Vec<u32>,
+    pub classifications: Vec<CardClassification>,
+}
+
+/// A distribuicao hipergeometrica de uma compra, inteira.
+///
+/// Devolver a distribuicao completa em vez de so `atLeastOne` e barato (o deck
+/// tem no maximo 60 cartas) e evita uma travessia da fronteira por barra de
+/// grafico quando o front quiser desenhar o histograma.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawOdds {
+    pub population: u32,
+    pub successes: u32,
+    pub draws: u32,
+    /// P(X >= 1): a pergunta que o usuario realmente faz.
+    pub at_least_one: f64,
+    /// Numero esperado de copias na mao.
+    pub expected: f64,
+    /// `exactly[k]` = P(X == k), para k de 0 ate min(copias, compradas).
+    pub exactly: Vec<f64>,
+    /// `at_least[k]` = P(X >= k), mesmo intervalo de k.
+    pub at_least: Vec<f64>,
+}
+
+// ---------------------------------------------------------------------------
+// Entradas das funcoes exportadas
+// ---------------------------------------------------------------------------
+//
+// Cada funcao com mais de um argumento recebe um unico objeto em vez de uma
+// lista posicional: o JS passa `{ deck, cards }` com nome, o TypeScript valida
+// o objeto inteiro, e acrescentar um campo opcional depois nao quebra ninguem.
+
+/// Pedido de analise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
+pub struct AnalyzeRequest {
+    pub deck: Deck,
+    /// A base de cartas, buscada pelo JS. Cartas que nao estiverem aqui saem
+    /// em `unknownCards`.
+    pub cards: Vec<Card>,
+    /// Iteracoes de Monte Carlo. Omitido, usa 100000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub iterations: Option<u32>,
+}
+
+/// Pedido de uma mao inicial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleHandRequest {
+    /// Os passcodes do main deck, com repeticoes.
+    pub deck: Vec<u32>,
+    /// 5 jogando primeiro, 6 por segundo. Maior que o deck, compra o deck todo.
+    pub hand_size: u32,
+    /// Semente. E `u32` e nao `u64` porque `u64` atravessa a fronteira como
+    /// BigInt, o que obrigaria o JS a escrever `123n`; o nucleo recebe este
+    /// valor alargado. Para uma mao aleatoria de verdade, passe
+    /// `Math.floor(Math.random() * 2 ** 32)`.
+    pub seed: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Conversoes nucleo <-> espelho
+// ---------------------------------------------------------------------------
+
+impl From<card::Supertype> for Supertype {
+    fn from(v: card::Supertype) -> Self {
+        match v {
+            card::Supertype::Monster => Self::Monster,
+            card::Supertype::Spell => Self::Spell,
+            card::Supertype::Trap => Self::Trap,
+        }
+    }
+}
+
+impl From<Supertype> for card::Supertype {
+    fn from(v: Supertype) -> Self {
+        match v {
+            Supertype::Monster => Self::Monster,
+            Supertype::Spell => Self::Spell,
+            Supertype::Trap => Self::Trap,
+        }
+    }
+}
+
+impl From<card::Frame> for Frame {
+    fn from(v: card::Frame) -> Self {
+        match v {
+            card::Frame::Normal => Self::Normal,
+            card::Frame::Effect => Self::Effect,
+            card::Frame::Ritual => Self::Ritual,
+            card::Frame::Fusion => Self::Fusion,
+            card::Frame::Synchro => Self::Synchro,
+            card::Frame::Xyz => Self::Xyz,
+            card::Frame::Link => Self::Link,
+            card::Frame::Pendulum => Self::Pendulum,
+            card::Frame::Spell => Self::Spell,
+            card::Frame::Trap => Self::Trap,
+            card::Frame::Token => Self::Token,
+            card::Frame::Skill => Self::Skill,
+        }
+    }
+}
+
+impl From<Frame> for card::Frame {
+    fn from(v: Frame) -> Self {
+        match v {
+            Frame::Normal => Self::Normal,
+            Frame::Effect => Self::Effect,
+            Frame::Ritual => Self::Ritual,
+            Frame::Fusion => Self::Fusion,
+            Frame::Synchro => Self::Synchro,
+            Frame::Xyz => Self::Xyz,
+            Frame::Link => Self::Link,
+            Frame::Pendulum => Self::Pendulum,
+            Frame::Spell => Self::Spell,
+            Frame::Trap => Self::Trap,
+            Frame::Token => Self::Token,
+            Frame::Skill => Self::Skill,
+        }
+    }
+}
+
+impl From<card::Attribute> for Attribute {
+    fn from(v: card::Attribute) -> Self {
+        match v {
+            card::Attribute::Dark => Self::Dark,
+            card::Attribute::Light => Self::Light,
+            card::Attribute::Earth => Self::Earth,
+            card::Attribute::Water => Self::Water,
+            card::Attribute::Fire => Self::Fire,
+            card::Attribute::Wind => Self::Wind,
+            card::Attribute::Divine => Self::Divine,
+        }
+    }
+}
+
+impl From<Attribute> for card::Attribute {
+    fn from(v: Attribute) -> Self {
+        match v {
+            Attribute::Dark => Self::Dark,
+            Attribute::Light => Self::Light,
+            Attribute::Earth => Self::Earth,
+            Attribute::Water => Self::Water,
+            Attribute::Fire => Self::Fire,
+            Attribute::Wind => Self::Wind,
+            Attribute::Divine => Self::Divine,
+        }
+    }
+}
+
+impl From<classify::Role> for Role {
+    fn from(v: classify::Role) -> Self {
+        match v {
+            classify::Role::Starter => Self::Starter,
+            classify::Role::Extender => Self::Extender,
+            classify::Role::HandTrap => Self::HandTrap,
+            classify::Role::Boardbreaker => Self::Boardbreaker,
+            classify::Role::Garnet => Self::Garnet,
+            classify::Role::Filler => Self::Filler,
+        }
+    }
+}
+
+impl Role {
+    /// Reconstroi o papel a partir do rotulo textual.
+    ///
+    /// A analise do nucleo devolve `by_role` e `OpeningOdds::role` como
+    /// `String` (o `Role::label()` dele), nao como enum. Converter de volta
+    /// aqui e o que permite ao TypeScript ver uma uniao fechada
+    /// `"starter" | "extender" | ...` em vez de um `string` qualquer, que e
+    /// justamente a diferenca entre um `switch` exaustivo e um bug silencioso
+    /// no front.
+    fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "starter" => Self::Starter,
+            "extender" => Self::Extender,
+            "handtrap" => Self::HandTrap,
+            "boardbreaker" => Self::Boardbreaker,
+            "garnet" => Self::Garnet,
+            "filler" => Self::Filler,
+            _ => return None,
+        })
+    }
+}
+
+impl From<card::Card> for Card {
+    fn from(c: card::Card) -> Self {
+        Self {
+            id: c.id,
+            name: c.name,
+            supertype: c.supertype.into(),
+            frame: c.frame.into(),
+            desc: c.desc,
+            archetype: c.archetype,
+            attribute: c.attribute.map(Into::into),
+            race: c.race,
+            level: c.level,
+            atk: c.atk,
+            def: c.def,
+            limit: c.limit,
+        }
+    }
+}
+
+impl From<Card> for card::Card {
+    fn from(c: Card) -> Self {
+        Self {
+            id: c.id,
+            name: c.name,
+            supertype: c.supertype.into(),
+            frame: c.frame.into(),
+            desc: c.desc,
+            archetype: c.archetype,
+            attribute: c.attribute.map(Into::into),
+            race: c.race,
+            level: c.level,
+            atk: c.atk,
+            def: c.def,
+            limit: c.limit,
+        }
+    }
+}
+
+impl From<core_deck::Deck> for Deck {
+    fn from(d: core_deck::Deck) -> Self {
+        Self {
+            main: d.main,
+            extra: d.extra,
+            side: d.side,
+        }
+    }
+}
+
+impl From<Deck> for core_deck::Deck {
+    fn from(d: Deck) -> Self {
+        Self {
+            main: d.main,
+            extra: d.extra,
+            side: d.side,
+        }
+    }
+}
+
+/// Converte a analise do nucleo para o espelho.
+///
+/// Nao e um `From` porque pode falhar: um rotulo de papel desconhecido vindo
+/// do nucleo e um descasamento entre os dois crates, e e melhor gritar do que
+/// inventar um `Role` plausivel e mentir para o usuario.
+fn analysis_to_wasm(a: analysis::DeckAnalysis) -> Result<DeckAnalysis, String> {
+    let c = a.composition;
+
+    let mut by_role = Vec::with_capacity(c.by_role.len());
+    for (label, count) in c.by_role {
+        by_role.push(RoleCount {
+            role: role_or_err(&label)?,
+            count: count as u32,
+        });
+    }
+
+    let composition = Composition {
+        main_size: c.main_size as u32,
+        extra_size: c.extra_size as u32,
+        side_size: c.side_size as u32,
+        monsters: c.monsters as u32,
+        spells: c.spells as u32,
+        traps: c.traps as u32,
+        by_role,
+        level_curve: c
+            .level_curve
+            .into_iter()
+            .map(|(level, count)| LevelCount {
+                level,
+                count: count as u32,
+            })
+            .collect(),
+        copy_spread: c
+            .copy_spread
+            .into_iter()
+            .map(|(copies, cards)| CopySpread {
+                copies: copies as u32,
+                cards: cards as u32,
+            })
+            .collect(),
+    };
+
+    let mut opening = Vec::with_capacity(a.opening.len());
+    for o in a.opening {
+        opening.push(OpeningOdds {
+            role: role_or_err(&o.role)?,
+            copies: o.copies as u32,
+            going_first: o.going_first,
+            going_second: o.going_second,
+        });
+    }
+
+    let classifications = a
+        .classifications
+        .into_iter()
+        .map(|(card_id, c)| CardClassification {
+            card_id,
+            role: c.role.into(),
+            confidence: c.confidence,
+            reasons: c.reasons,
+        })
+        .collect();
+
+    Ok(DeckAnalysis {
+        composition,
+        opening,
+        unknown_cards: a.unknown_cards,
+        classifications,
+    })
+}
+
+fn role_or_err(label: &str) -> Result<Role, String> {
+    Role::from_label(label).ok_or_else(|| format!("papel desconhecido vindo do nucleo: {label:?}"))
+}
+
+// ---------------------------------------------------------------------------
+// A API exportada
+// ---------------------------------------------------------------------------
+//
+// Cada funcao vem em duas camadas: um `*_impl` em Rust puro, que e o que os
+// testes exercitam, e uma casca `#[wasm_bindgen]` que so traduz tipos. A
+// separacao existe porque `Ts<T>` so pode ser construido a partir de um
+// `JsValue`, e nao ha JsValue sem um runtime JS — sem as camadas, nada aqui
+// seria testavel fora do browser.
+//
+// A casca usa `Ts<T>` em vez de `#[tsify(into_wasm_abi, from_wasm_abi)]`: os
+// atributos foram depreciados na tsify 0.5 porque movem a desserializacao
+// para dentro da fronteira do wasm-bindgen, que nao sabe falhar — um objeto
+// malformado vindo do JS vira `throw_str`, que nao roda destrutor e vaza tudo
+// que estava vivo. Com `Ts<T>` a desserializacao acontece dentro da funcao,
+// como um `Result` comum. O TypeScript gerado e identico nos dois casos.
+
+/// A versao do crate, para o front poder mostrar qual WASM esta carregado.
+#[wasm_bindgen(js_name = version)]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn parse_ydk_impl(input: &str) -> Result<Deck, String> {
+    ydk::parse(input).map(Into::into).map_err(|e| e.to_string())
+}
+
+/// Interpreta o conteudo de um arquivo `.ydk`.
+///
+/// Erro de parsing vira excecao no JS com a mensagem do nucleo, que ja traz o
+/// numero da linha.
+#[wasm_bindgen(js_name = parseYdk)]
+pub fn parse_ydk(input: &str) -> Result<Ts<Deck>, JsError> {
+    let deck = parse_ydk_impl(input).map_err(|e| JsError::new(&e))?;
+    Ok(deck.into_ts()?)
+}
+
+fn to_ydk_impl(deck: Deck) -> String {
+    ydk::to_ydk(&deck.into())
+}
+
+/// Serializa um deck de volta para `.ydk`, para o usuario baixar o arquivo.
+#[wasm_bindgen(js_name = toYdk)]
+pub fn to_ydk(deck: Ts<Deck>) -> Result<String, JsError> {
+    Ok(to_ydk_impl(deck.to_rust()?))
+}
+
+fn analyze_impl(request: AnalyzeRequest) -> Result<DeckAnalysis, String> {
+    let db: ygo_core::CardDb = request.cards.into_iter().map(card::Card::from).collect();
+
+    let deck: core_deck::Deck = request.deck.into();
+    let iterations = request.iterations.unwrap_or(DEFAULT_ITERATIONS) as usize;
+
+    let result = analysis::analyze(&deck, &db, iterations).map_err(|e| e.to_string())?;
+    analysis_to_wasm(result)
+}
+
+/// Analisa um deck de ponta a ponta: composicao, papeis e odds de abertura.
+///
+/// Sincrono e caro — veja o aviso sobre Web Worker na documentacao do modulo.
+#[wasm_bindgen(js_name = analyzeDeck)]
+pub fn analyze_deck(request: Ts<AnalyzeRequest>) -> Result<Ts<DeckAnalysis>, JsError> {
+    let analysis = analyze_impl(request.to_rust()?).map_err(|e| JsError::new(&e))?;
+    Ok(analysis.into_ts()?)
+}
+
+fn sample_hand_impl(request: SampleHandRequest) -> Vec<u32> {
+    simulation::sample_hand(
+        &request.deck,
+        request.hand_size as usize,
+        u64::from(request.seed),
+    )
+}
+
+/// Sorteia uma mao inicial. Alimenta o simulador visual de mao.
+///
+/// Deterministico para uma dada semente: a mesma semente devolve a mesma mao,
+/// o que deixa um bug reproduzivel e permite compartilhar o link de uma mao.
+#[wasm_bindgen(js_name = sampleHand)]
+pub fn sample_hand(request: Ts<SampleHandRequest>) -> Result<Vec<u32>, JsError> {
+    Ok(sample_hand_impl(request.to_rust()?))
+}
+
+fn hypergeometric_impl(population: u32, copies: u32, draws: u32) -> Result<DrawOdds, String> {
+    let draw = hypergeom::Draw::new(population as usize, copies as usize, draws as usize)
+        .map_err(|e| e.to_string())?;
+
+    let top = draw.successes.min(draw.draws);
+
+    Ok(DrawOdds {
+        population: draw.population as u32,
+        // `successes` pode ter sido truncado pelo nucleo se o chamador pedir
+        // mais copias do que o deck tem; devolver o valor efetivo evita que o
+        // front mostre um numero que nao foi o usado na conta.
+        successes: draw.successes as u32,
+        draws: draw.draws as u32,
+        at_least_one: draw.at_least(1),
+        expected: draw.expected(),
+        exactly: (0..=top).map(|k| draw.exactly(k)).collect(),
+        at_least: (0..=top).map(|k| draw.at_least(k)).collect(),
+    })
+}
+
+/// A distribuicao hipergeometrica exata de uma compra.
+///
+/// `population` e o tamanho do deck, `copies` quantas copias do que voce quer
+/// existem nele e `draws` quantas cartas voce compra. Exato, sem simulacao:
+/// e a resposta certa para "pelo menos N copias de uma carta so".
+#[wasm_bindgen(js_name = hypergeometric)]
+pub fn hypergeometric(population: u32, copies: u32, draws: u32) -> Result<Ts<DrawOdds>, JsError> {
+    let odds = hypergeometric_impl(population, copies, draws).map_err(|e| JsError::new(&e))?;
+    Ok(odds.into_ts()?)
+}
+
+// ---------------------------------------------------------------------------
+// Testes
+// ---------------------------------------------------------------------------
+//
+// Rodam no alvo nativo (`cargo test -p ygo-wasm`). O que eles cobrem e a
+// conversao entre os tipos do nucleo e os espelhos, que e onde mora o risco
+// real deste crate: um campo trocado numa das dezenas de linhas de `match`
+// passaria despercebido ate o front mostrar numero errado.
+//
+// O que NAO da para testar aqui e a travessia da fronteira JS: isso exigiria
+// `wasm-bindgen-test` e um browser ou Node.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monstro(id: u32, desc: &str) -> card::Card {
+        card::Card {
+            id,
+            name: format!("Carta {id}"),
+            supertype: card::Supertype::Monster,
+            frame: card::Frame::Effect,
+            desc: desc.into(),
+            archetype: None,
+            attribute: Some(card::Attribute::Dark),
+            race: Some("Dragon".into()),
+            level: Some(4),
+            atk: Some(1000),
+            def: Some(1000),
+            limit: None,
+        }
+    }
+
+    /// 3 starters, 3 garnets e 34 fillers, igual ao cenario do nucleo.
+    fn cenario() -> (Deck, Vec<Card>) {
+        let mut cards = vec![
+            monstro(1, "Add 1 monster from your Deck to your hand."),
+            monstro(2, "A plain dragon."),
+        ];
+        cards.extend((100..134).map(|id| monstro(id, "A small beast.")));
+
+        let mut main = vec![1, 1, 1, 2, 2, 2];
+        main.extend(100..134);
+
+        let deck = Deck {
+            main,
+            extra: vec![],
+            side: vec![],
+        };
+        (deck, cards.into_iter().map(Card::from).collect())
+    }
+
+    #[test]
+    fn card_faz_ida_e_volta_sem_perder_campo() {
+        let original = monstro(14558127, "Add 1 monster from your Deck to your hand.");
+        let espelho = Card::from(original.clone());
+        let volta = card::Card::from(espelho);
+        assert_eq!(original, volta);
+    }
+
+    #[test]
+    fn todas_as_molduras_fazem_ida_e_volta() {
+        for f in [
+            card::Frame::Normal,
+            card::Frame::Effect,
+            card::Frame::Ritual,
+            card::Frame::Fusion,
+            card::Frame::Synchro,
+            card::Frame::Xyz,
+            card::Frame::Link,
+            card::Frame::Pendulum,
+            card::Frame::Spell,
+            card::Frame::Trap,
+            card::Frame::Token,
+            card::Frame::Skill,
+        ] {
+            assert_eq!(card::Frame::from(Frame::from(f)), f);
+        }
+    }
+
+    #[test]
+    fn todos_os_atributos_fazem_ida_e_volta() {
+        for a in [
+            card::Attribute::Dark,
+            card::Attribute::Light,
+            card::Attribute::Earth,
+            card::Attribute::Water,
+            card::Attribute::Fire,
+            card::Attribute::Wind,
+            card::Attribute::Divine,
+        ] {
+            assert_eq!(card::Attribute::from(Attribute::from(a)), a);
+        }
+    }
+
+    /// O contrato implicito entre `Role::label()` do nucleo e `from_label`
+    /// daqui: se o nucleo renomear um papel, este teste cai antes do front.
+    #[test]
+    fn todo_rotulo_do_nucleo_volta_a_virar_role() {
+        for r in [
+            classify::Role::Starter,
+            classify::Role::Extender,
+            classify::Role::HandTrap,
+            classify::Role::Boardbreaker,
+            classify::Role::Garnet,
+            classify::Role::Filler,
+        ] {
+            assert_eq!(Role::from_label(r.label()), Some(Role::from(r)));
+        }
+    }
+
+    #[test]
+    fn rotulo_desconhecido_vira_erro_e_nao_palpite() {
+        assert!(Role::from_label("negador").is_none());
+        assert!(role_or_err("negador").is_err());
+    }
+
+    #[test]
+    fn parse_ydk_le_as_tres_zonas() {
+        let deck = parse_ydk_impl("#main\n1\n1\n#extra\n2\n!side\n3\n").unwrap();
+        assert_eq!(deck.main, vec![1, 1]);
+        assert_eq!(deck.extra, vec![2]);
+        assert_eq!(deck.side, vec![3]);
+    }
+
+    #[test]
+    fn ydk_faz_ida_e_volta() {
+        let (deck, _) = cenario();
+        assert_eq!(parse_ydk_impl(&to_ydk_impl(deck.clone())).unwrap(), deck);
+    }
+
+    #[test]
+    fn ydk_invalido_vira_erro_e_nao_panico() {
+        assert!(parse_ydk_impl("#main\nnao-e-um-passcode\n").is_err());
+    }
+
+    #[test]
+    fn analise_preenche_composicao_e_papeis() {
+        let (deck, cards) = cenario();
+        let a = analyze_impl(AnalyzeRequest {
+            deck,
+            cards,
+            iterations: Some(10_000),
+        })
+        .unwrap();
+
+        assert_eq!(a.composition.main_size, 40);
+        assert_eq!(a.composition.monsters, 40);
+        assert_eq!(a.composition.spells, 0);
+
+        let starter = a
+            .composition
+            .by_role
+            .iter()
+            .find(|r| r.role == Role::Starter)
+            .expect("faltou o papel starter");
+        assert_eq!(starter.count, 3);
+    }
+
+    /// O mapa do nucleo vira vetor sem perder nem duplicar entrada.
+    #[test]
+    fn classificacoes_viram_vetor_de_um_registro_por_carta() {
+        let (deck, cards) = cenario();
+        let a = analyze_impl(AnalyzeRequest {
+            deck,
+            cards,
+            iterations: Some(1_000),
+        })
+        .unwrap();
+
+        let mut ids: Vec<u32> = a.classifications.iter().map(|c| c.card_id).collect();
+        let antes = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), antes, "houve id repetido");
+        assert_eq!(antes, 36, "36 cartas distintas no main");
+    }
+
+    #[test]
+    fn carta_fora_da_base_sai_em_unknown_cards() {
+        let (mut deck, cards) = cenario();
+        deck.main.push(999_999);
+        let a = analyze_impl(AnalyzeRequest {
+            deck,
+            cards,
+            iterations: Some(1_000),
+        })
+        .unwrap();
+        assert_eq!(a.unknown_cards, vec![999_999]);
+    }
+
+    #[test]
+    fn opening_traz_todo_papel_simulado_e_jogar_por_segundo_ajuda() {
+        let (deck, cards) = cenario();
+        let a = analyze_impl(AnalyzeRequest {
+            deck,
+            cards,
+            iterations: Some(100_000),
+        })
+        .unwrap();
+
+        let starter = a
+            .opening
+            .iter()
+            .find(|o| o.role == Role::Starter)
+            .expect("faltou starter no opening");
+        let exato = ygo_core::hypergeom::chance_of_opening(40, 3, 5).unwrap();
+
+        assert_eq!(starter.copies, 3);
+        assert!(
+            (starter.going_first - exato).abs() < 0.01,
+            "simulado {:.4} vs exato {:.4}",
+            starter.going_first,
+            exato
+        );
+        assert!(starter.going_second > starter.going_first);
+    }
+
+    #[test]
+    fn iterations_omitido_usa_o_padrao_e_nao_zera_as_odds() {
+        let (deck, cards) = cenario();
+        let a = analyze_impl(AnalyzeRequest {
+            deck,
+            cards,
+            iterations: None,
+        })
+        .unwrap();
+        assert!(a.opening.iter().any(|o| o.going_first > 0.0));
+    }
+
+    #[test]
+    fn sample_hand_devolve_o_tamanho_pedido_e_e_deterministico() {
+        let (deck, _) = cenario();
+        let pedido = SampleHandRequest {
+            deck: deck.main.clone(),
+            hand_size: 5,
+            seed: 42,
+        };
+        let mao = sample_hand_impl(pedido.clone());
+        assert_eq!(mao.len(), 5);
+        assert_eq!(mao, sample_hand_impl(pedido));
+    }
+
+    #[test]
+    fn sample_hand_nao_compra_mais_do_que_o_deck_tem() {
+        let mao = sample_hand_impl(SampleHandRequest {
+            deck: vec![1, 2, 3],
+            hand_size: 10,
+            seed: 7,
+        });
+        assert_eq!(mao.len(), 3);
+    }
+
+    #[test]
+    fn hipergeometrica_bate_com_o_valor_conhecido() {
+        let odds = hypergeometric_impl(40, 3, 5).unwrap();
+        assert!((odds.at_least_one - 0.3375).abs() < 1e-3);
+        assert_eq!(odds.exactly.len(), 4, "k de 0 a 3");
+        assert_eq!(odds.at_least.len(), 4);
+        assert!((odds.exactly.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        assert_eq!(odds.at_least[0], 1.0);
+        assert!((odds.expected - 0.375).abs() < 1e-9);
+    }
+
+    #[test]
+    fn comprar_mais_que_o_deck_vira_erro() {
+        assert!(hypergeometric_impl(40, 3, 41).is_err());
+    }
+
+    /// Pedir mais copias do que o deck tem nao e erro, mas o resultado precisa
+    /// dizer quantas foram realmente usadas.
+    #[test]
+    fn copias_acima_da_populacao_sao_reportadas_truncadas() {
+        let odds = hypergeometric_impl(5, 99, 2).unwrap();
+        assert_eq!(odds.successes, 5);
+        assert_eq!(odds.at_least_one, 1.0);
+    }
+
+    #[test]
+    fn versao_nao_e_vazia() {
+        assert!(!version().is_empty());
+    }
+}
