@@ -151,6 +151,47 @@ posterior à da impressão original. Numa consulta por `id` a própria API já
 filtra as artes, então quem escreveu um passcode específico no `.ydk` continua
 com ele.
 
+## Quando a heurística erra
+
+A classificação por papel é heurística: lê o texto da carta e chuta. Acerta
+bastante e erra de vez em quando, e quando errava não havia o que fazer — um
+papel errado contamina a taxa de abertura, a vulnerabilidade, o otimizador e
+as cores do grafo de uma vez só, porque todos leem do mesmo lugar.
+
+O `--papeis` do CLI e o painel “Corrigir papéis” no site são a válvula de
+escape. Uma linha por carta:
+
+```text
+# Bingo Machine busca três cartas; aqui ela inicia a linha
+Bingo Machine, Go!!! = starter
+89631139 = filler
+```
+
+A chave é o passcode ou o nome em inglês, comparado de forma normalizada —
+aspas curvas e espaço duplo, que é o que se ganha copiando de um site, não
+atrapalham. O passcode ganha do nome quando os dois apontam para a mesma
+carta, porque quem escreveu o passcode foi mais específico de propósito.
+
+No deck de exemplo, duas correções levam a taxa de abertura de 74,0% para
+85,1% e zeram o garnet. Esse salto é a medida de quanto uma classificação
+errada estava custando.
+
+Três decisões sobre erro, que importam mais que o formato:
+
+Erro de sintaxe aponta a **linha** e, no caso de papel inválido, lista os
+válidos. Uma chave repetida é erro em vez de "a última vence", porque ordem é
+o tipo de regra que ninguém lembra ao editar o arquivo.
+
+Uma entrada que não casa com nenhuma carta do deck **não** é erro — o mesmo
+arquivo serve para vários decks — mas é reportada, com a grafia original. Sem
+esse aviso, "digitei o nome errado" e "esta carta não está neste deck" são
+indistinguíveis, e a pessoa segue lendo números errados achando que corrigiu.
+
+No site, o texto é validado enquanto você digita, mas o selo de "correções
+ativas" conta o que está **aplicado**, não o rascunho: ele fica ao lado dos
+números que aquelas correções produziram, e contar o rascunho faria a tela
+dizer duas coisas opostas ao mesmo tempo.
+
 ## De que o deck morre
 
 O comando `vuln` e a seção equivalente no site respondem três perguntas que a
@@ -399,6 +440,9 @@ cargo run -p ygo-cli -- analyze exemplos/blue-eyes.ydk
 # mais iteracoes, ou saida JSON para outra ferramenta consumir
 cargo run -p ygo-cli -- analyze exemplos/blue-eyes.ydk --iterations 500000 --json
 
+# corrigindo a classificacao da heuristica
+cargo run -p ygo-cli -- analyze exemplos/blue-eyes.ydk --papeis exemplos/papeis-exemplo.txt
+
 # de que o deck morre
 cargo run -p ygo-cli -- vuln exemplos/blue-eyes.ydk
 
@@ -443,7 +487,7 @@ cargo build -p ygo-wasm --target wasm32-unknown-unknown
 
 Tudo abaixo tem teste e foi verificado rodando, não só compilando.
 
-**Núcleo (`ygo-core`), 248 testes:**
+**Núcleo (`ygo-core`), 259 testes:**
 
 - Parser e serializador de `.ydk`, ida e volta preservando o deck, erro com
   número da linha, tolerância a CRLF e comentários.
@@ -465,6 +509,8 @@ Tudo abaixo tem teste e foi verificado rodando, não só compilando.
   não perseguir ruído de Monte Carlo.
 - `diff`: comparação entre listas e validação de legalidade com relatório
   completo, em vez de parar no primeiro erro.
+- `overrides`: correção manual da classificação, com erro apontando a linha e
+  aviso para entrada que não casou com nenhuma carta.
 
 **Dados (`ygo-data`), 17 testes:** cliente da YGOPRODeck com cache em disco,
 modo offline, resolução de artes alternativas e degradação graciosa quando o
@@ -472,7 +518,7 @@ cache está corrompido.
 
 **CLI (`ygo-cli`):** `analyze`, `hand`, `odds`, `validate` e `diff`.
 
-**Ponte WASM (`ygo-wasm`), 28 testes:** tipos TypeScript gerados a partir dos
+**Ponte WASM (`ygo-wasm`), 31 testes:** tipos TypeScript gerados a partir dos
 structs Rust via `tsify` — nenhuma interface é mantida nas duas linguagens.
 
 **Site (`web/`):** Svelte 5 + Vite, com o WASM rodando num Web Worker. Cem mil
@@ -507,12 +553,12 @@ Nibiru é medida por proxy.
 
 ## Roadmap
 
-1. Override manual da classificação por arquivo, com os acertos virando teste
-   de regressão. Hoje a heurística erra e não há como corrigi-la.
-2. Minerar listas de torneio para inferir sinergia por co-ocorrência.
-3. Suporte a Master Duel e a formatos antigos (banlists separadas).
-4. Pool do otimizador vindo de fora do deck: hoje ele só rearranja o que já
+1. Minerar listas de torneio para inferir sinergia por co-ocorrência.
+2. Suporte a Master Duel e a formatos antigos (banlists separadas).
+3. Pool do otimizador vindo de fora do deck: hoje ele só rearranja o que já
    está lá, ou o side.
+4. Transformar as correções de papel em casos de regressão da heurística: o
+   arquivo já registra onde ela erra, falta fechar o ciclo.
 
 ---
 

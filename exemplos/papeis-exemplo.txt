@@ -1,0 +1,13 @@
+# Correcoes de papel para o deck de exemplo.
+#
+# Formato: chave = papel, uma por linha. A chave e o passcode ou o nome em
+# ingles. Papeis: starter, extender, handtrap, boardbreaker, consistency,
+# interaction, garnet, filler.
+
+# Bingo Machine busca tres cartas; a heuristica le como consistencia pura,
+# mas neste deck ela e o que inicia a linha.
+Bingo Machine, Go!!! = starter
+
+# Trade-In descarta um nivel 8 para comprar duas: o Blue-Eyes na mao deixa de
+# ser carta morta quando ha Trade-In, mas isso a heuristica nao modela.
+Blue-Eyes White Dragon = filler

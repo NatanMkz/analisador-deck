@@ -6,6 +6,7 @@ use crate::condition::{Condition, GroupSet};
 use crate::db::CardDb;
 use crate::deck::Deck;
 use crate::error::Result;
+use crate::overrides::Overrides;
 use crate::simulation::{
     HAND_GOING_FIRST, HAND_GOING_SECOND, SimulationConfig, SimulationResult, simulate_many,
 };
@@ -54,6 +55,20 @@ pub struct DeckAnalysis {
 /// Todo papel vira um grupo de mesmo nome, mais um grupo `any` com o deck
 /// inteiro, util como denominador em condicoes.
 pub fn groups_from_roles(deck: &Deck, db: &CardDb) -> (GroupSet, BTreeMap<CardId, Classification>) {
+    groups_from_roles_with(deck, db, &Overrides::new())
+}
+
+/// Como [`groups_from_roles`], com correcoes manuais por cima da heuristica.
+///
+/// O override entra aqui, e nao dentro de `classify`, porque este e o unico
+/// ponto por onde todo o resto passa: taxa de abertura, vulnerabilidade,
+/// otimizador e grafo leem o papel daqui. Corrigir num lugar corrige em
+/// todos, que e exatamente o que se espera ao consertar uma classificacao.
+pub fn groups_from_roles_with(
+    deck: &Deck,
+    db: &CardDb,
+    overrides: &Overrides,
+) -> (GroupSet, BTreeMap<CardId, Classification>) {
     let mut groups = GroupSet::new();
     let mut classifications = BTreeMap::new();
 
@@ -68,7 +83,10 @@ pub fn groups_from_roles(deck: &Deck, db: &CardDb) -> (GroupSet, BTreeMap<CardId
             continue;
         }
         if let Some(card) = db.get(id) {
-            let c = classify(card);
+            let c = match overrides.role_for(card) {
+                Some(role) => Classification::manual(role),
+                None => classify(card),
+            };
             groups.add(c.role.label(), id);
             classifications.insert(id, c);
         }
@@ -80,7 +98,17 @@ pub fn groups_from_roles(deck: &Deck, db: &CardDb) -> (GroupSet, BTreeMap<CardId
 
 /// Analisa um deck de ponta a ponta.
 pub fn analyze(deck: &Deck, db: &CardDb, iterations: usize) -> Result<DeckAnalysis> {
-    let (groups, classifications) = groups_from_roles(deck, db);
+    analyze_with(deck, db, iterations, &Overrides::new())
+}
+
+/// Como [`analyze`], com correcoes manuais de papel.
+pub fn analyze_with(
+    deck: &Deck,
+    db: &CardDb,
+    iterations: usize,
+    overrides: &Overrides,
+) -> Result<DeckAnalysis> {
+    let (groups, classifications) = groups_from_roles_with(deck, db, overrides);
 
     let mut composition = Composition {
         main_size: deck.main.len(),

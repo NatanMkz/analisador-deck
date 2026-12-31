@@ -45,6 +45,7 @@ use crate::card::{Attribute, Card, CardId, Frame, Supertype};
 use crate::classify::{self, Role};
 use crate::db::CardDb;
 use crate::deck::{Deck, Zone};
+use crate::overrides::Overrides;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -233,6 +234,11 @@ impl From<GraphWire> for DeckGraph {
 /// Cartas ausentes da base sao ignoradas como nos e listadas em
 /// [`DeckGraph::unknown`].
 pub fn build(deck: &Deck, db: &CardDb) -> DeckGraph {
+    build_with(deck, db, &Overrides::new())
+}
+
+/// Como [`build`], com correcoes manuais de papel nos nos.
+pub fn build_with(deck: &Deck, db: &CardDb, overrides: &Overrides) -> DeckGraph {
     let mut graph = DeckGraph {
         nodes: Vec::new(),
         edges: Vec::new(),
@@ -265,7 +271,9 @@ pub fn build(deck: &Deck, db: &CardDb) -> DeckGraph {
             frame: card.frame,
             supertype: card.supertype,
             archetype: card.archetype.clone(),
-            role: classify::classify(card).role,
+            role: overrides
+                .role_for(card)
+                .unwrap_or_else(|| classify::classify(card).role),
             out_degree: 0,
             in_degree: 0,
         })

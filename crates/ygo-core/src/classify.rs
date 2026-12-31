@@ -114,6 +114,19 @@ pub struct Classification {
 }
 
 impl Classification {
+    /// Papel afirmado por uma pessoa, via arquivo de correcoes.
+    ///
+    /// Confianca 1.0 aqui nao e a heuristica se gabando: e a ausencia de
+    /// heuristica. O motivo vai junto para o relatorio poder distinguir um
+    /// papel deduzido de um papel decidido.
+    pub fn manual(role: Role) -> Self {
+        Self {
+            role,
+            confidence: 1.0,
+            reasons: vec!["definido a mao".into()],
+        }
+    }
+
     fn new(role: Role, confidence: f64, reasons: Vec<String>) -> Self {
         Self {
             role,

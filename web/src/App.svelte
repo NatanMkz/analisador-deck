@@ -2,6 +2,7 @@
   import Grafo from './lib/Grafo.svelte'
   import Vulnerabilidade from './lib/Vulnerabilidade.svelte'
   import Otimizador from './lib/Otimizador.svelte'
+  import Papeis from './lib/Papeis.svelte'
   import { analyzer } from './lib/analyzer'
   import { fetchCards, fetchCardsByName } from './lib/api'
   import { ROLE_COLOR, ROLE_LABEL, pct } from './lib/roles'
@@ -32,6 +33,12 @@
    * outro combo sem reimportar nem bater na API de novo.
    */
   let cartasResolvidas: Card[] = []
+  /**
+   * Correcoes manuais de papel, aplicadas a tudo que depende de papel.
+   * String vazia significa "so a heuristica".
+   */
+  let papeis = $state('')
+
   /** O otimizador so roda quando pedido: e a conta mais cara daqui. */
   let otimizacao = $state<OptimizationView | null>(null)
   let otimizando = $state(false)
@@ -107,6 +114,7 @@
         cartasResolvidas,
         iteracoes,
         combo,
+        papeis,
       )
     } catch (e) {
       erro = e instanceof Error ? e.message : String(e)
@@ -125,12 +133,24 @@
         cartasResolvidas,
         incluirSide,
         permitirEsvaziar,
+        papeis,
       )
     } catch (e) {
       erro = e instanceof Error ? e.message : String(e)
     } finally {
       otimizando = false
     }
+  }
+
+  /**
+   * Troca as correcoes e refaz a analise inteira.
+   *
+   * Nao da para recalcular so uma secao aqui, diferente do combo: o papel
+   * entra na composicao, nos grupos, no grafo e no otimizador.
+   */
+  async function aplicarPapeis(texto: string) {
+    papeis = texto
+    if (deck) await analisar()
   }
 
   async function analisar() {
@@ -154,8 +174,8 @@
       // Sem isto o worker recusa a mensagem com "could not be cloned".
       // Uma copia so do snapshot serve para as duas chamadas.
       const instantaneo = $state.snapshot(deck)
-      analise = await analyzer.analyze(instantaneo, cards, iteracoes)
-      grafo = await analyzer.graph(instantaneo, cards)
+      analise = await analyzer.analyze(instantaneo, cards, iteracoes, papeis)
+      grafo = await analyzer.graph(instantaneo, cards, papeis)
       duracao = Math.round(performance.now() - inicio)
       await sortearMao()
 
@@ -241,6 +261,10 @@
           <option value={1_000_000}>1 milhão</option>
         </select>
       </label>
+    </div>
+
+    <div class="mt-3">
+      <Papeis valor={papeis} aplicando={carregando} onAplicar={aplicarPapeis} />
     </div>
 
     {#if erro}

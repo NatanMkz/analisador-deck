@@ -38,6 +38,7 @@ pub mod graph;
 pub mod hypergeom;
 pub mod import;
 pub mod optimizer;
+pub mod overrides;
 pub mod rng;
 pub mod simulation;
 pub mod vulnerability;

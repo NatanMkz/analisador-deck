@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use ygo_core::analysis::{self, DeckAnalysis, analyze};
+use ygo_core::analysis::{self, DeckAnalysis};
 use ygo_core::card::CardId;
 use ygo_core::condition::Condition;
 use ygo_core::db::CardDb;
@@ -17,6 +17,7 @@ use ygo_core::import::{self, Imported};
 use ygo_core::optimizer::{
     Objective, ObjectiveTerm, OptimizationReport, Optimizer, OptimizerConfig, StopReason,
 };
+use ygo_core::overrides::{self, Overrides};
 use ygo_core::simulation::SimulationConfig;
 use ygo_core::simulation::sample_hand;
 use ygo_core::vulnerability::{self, VulnerabilityConfig, VulnerabilityReport};
@@ -37,6 +38,13 @@ struct Cli {
     /// Nunca acessar a rede; usar apenas o que ja esta em cache.
     #[arg(long, global = true)]
     offline: bool,
+
+    /// Arquivo de correcoes de papel, uma por linha: `chave = papel`.
+    ///
+    /// A chave e o passcode ou o nome em ingles. Corrige a heuristica de
+    /// classificacao em todos os comandos de uma vez.
+    #[arg(long, global = true, value_name = "ARQUIVO")]
+    papeis: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -178,7 +186,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             imprimir_notas(&imp);
             let parsed = imp.deck;
 
-            let (grupos, _) = analysis::groups_from_roles(&parsed, &db);
+            let papeis = carregar_papeis(cli.papeis.as_deref(), &parsed, &db)?;
+            let (grupos, _) = analysis::groups_from_roles_with(&parsed, &db, &papeis);
 
             // Sem `--combo`, a pergunta e a mesma do resto da ferramenta:
             // "esta mao abre?" significa ter pelo menos um starter.
@@ -218,7 +227,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             imprimir_notas(&imp);
             let parsed = imp.deck;
 
-            let (grupos, _) = analysis::groups_from_roles(&parsed, &db);
+            let papeis = carregar_papeis(cli.papeis.as_deref(), &parsed, &db)?;
+            let (grupos, _) = analysis::groups_from_roles_with(&parsed, &db, &papeis);
 
             // Sem objetivo explicito, persegue exatamente os dois numeros que
             // a ferramenta ja mostra em todo lugar: abrir com starter e nao
@@ -362,7 +372,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("({baixadas} cartas baixadas e guardadas em cache)\n");
             }
 
-            let analise = analyze(&parsed, &db, iterations)?;
+            let papeis = carregar_papeis(cli.papeis.as_deref(), &parsed, &db)?;
+            let analise = analysis::analyze_with(&parsed, &db, iterations, &papeis)?;
             let validacao = diff::validate(&parsed, &db);
 
             if json {
@@ -401,6 +412,36 @@ fn carregar(
 }
 
 /// Mostra o que a importacao decidiu por conta propria.
+/// Le o arquivo de correcoes, quando foi pedido.
+///
+/// Um arquivo que existe mas nao casa com nada e o caso perigoso: sem aviso,
+/// a pessoa acha que corrigiu e segue lendo numeros errados. Por isso o
+/// relatorio de sobras sai por stderr, junto.
+fn carregar_papeis(
+    caminho: Option<&Path>,
+    deck: &ygo_core::deck::Deck,
+    db: &CardDb,
+) -> Result<Overrides, Box<dyn std::error::Error>> {
+    let Some(p) = caminho else {
+        return Ok(Overrides::new());
+    };
+    let texto =
+        std::fs::read_to_string(p).map_err(|e| format!("nao consegui ler {}: {e}", p.display()))?;
+    let o = overrides::parse(&texto).map_err(|e| format!("{}: {e}", p.display()))?;
+
+    let sobrando = o.unused(deck, db);
+    if !sobrando.is_empty() {
+        eprintln!("Correcoes que nao casaram com nenhuma carta deste deck:");
+        for (chave, linha) in &sobrando {
+            eprintln!("  - linha {linha}: {chave}");
+        }
+        eprintln!();
+    } else if !o.is_empty() {
+        eprintln!("{} correcao(oes) de papel aplicada(s).\n", o.len());
+    }
+    Ok(o)
+}
+
 fn imprimir_notas(imp: &Imported) {
     if !imp.has_notes() {
         return;

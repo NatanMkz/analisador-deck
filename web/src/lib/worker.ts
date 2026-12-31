@@ -16,6 +16,8 @@ import init, {
   analyzeVulnerability,
   checkCombo,
   comboGroups,
+  checkOverrides,
+  overrideRoles,
   optimizeDeck,
   buildGraph,
   hypergeometric,
@@ -34,6 +36,7 @@ import type {
   DrawOdds,
   VulnerabilityView,
   ComboCheck,
+  OverrideCheck,
   OptimizationView,
   ImportInfo,
   ImportOutcome,
@@ -75,12 +78,16 @@ const api = {
     await garantirInit()
     return importDeck({ text, cards })
   },
-  async analyze(deck: Deck, cards: Card[], iterations: number): Promise<DeckAnalysis> {
+  async analyze(
+    deck: Deck,
+    cards: Card[],
+    iterations: number,
+    overrides?: string,
+  ): Promise<DeckAnalysis> {
     await garantirInit()
-    const req: AnalyzeRequest = { deck, cards, iterations }
+    const req: AnalyzeRequest = { deck, cards, iterations, overrides }
     return analyzeDeck(req)
   },
-
 
   /**
    * Confere uma condicao da DSL sem simular nada.
@@ -91,6 +98,18 @@ const api = {
   async checkCombo(texto: string): Promise<ComboCheck> {
     await garantirInit()
     return checkCombo(texto)
+  },
+
+  /** Confere o texto das correcoes de papel, sem analisar deck nenhum. */
+  async checkOverrides(texto: string): Promise<OverrideCheck> {
+    await garantirInit()
+    return checkOverrides(texto)
+  },
+
+  /** Os papeis que uma correcao pode atribuir. */
+  async overrideRoles(): Promise<string[]> {
+    await garantirInit()
+    return overrideRoles()
   },
 
   /** Os nomes de grupo que uma condicao pode citar. */
@@ -111,9 +130,10 @@ const api = {
     cards: Card[],
     iterations: number,
     combo?: string,
+    overrides?: string,
   ): Promise<VulnerabilityView> {
     await garantirInit()
-    return analyzeVulnerability({ deck, cards, iterations, combo })
+    return analyzeVulnerability({ deck, cards, iterations, combo, overrides })
   },
 
   /**
@@ -127,6 +147,7 @@ const api = {
     cards: Card[],
     includeSide: boolean,
     allowEmptying: boolean,
+    overrides?: string,
   ): Promise<OptimizationView> {
     await garantirInit()
     return optimizeDeck({
@@ -137,13 +158,14 @@ const api = {
       includeSide,
       allowEmptying,
       fast: true,
+      overrides,
     })
   },
 
   /** Monta o grafo de dependencias: quem busca, invoca ou serve de material. */
-  async graph(deck: Deck, cards: Card[]): Promise<DeckGraphView> {
+  async graph(deck: Deck, cards: Card[], overrides?: string): Promise<DeckGraphView> {
     await garantirInit()
-    return buildGraph({ deck, cards })
+    return buildGraph({ deck, cards, overrides })
   },
   // Recebe os passcodes do main, nao o Deck inteiro: sortear mao so olha o main.
   async hand(main: number[], size: number, seed: number): Promise<number[]> {

@@ -76,7 +76,7 @@ use wasm_bindgen::prelude::*;
 
 use ygo_core::{
     analysis, card, classify, condition, deck as core_deck, dsl, graph, hypergeom, optimizer,
-    simulation, vulnerability, ydk,
+    overrides, simulation, vulnerability, ydk,
 };
 
 /// Iteracoes de Monte Carlo quando o chamador nao pede um numero.
@@ -327,6 +327,10 @@ pub struct AnalyzeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tsify(optional)]
     pub iterations: Option<u32>,
+    /// Correcoes manuais de papel, no formato `chave = papel` por linha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub overrides: Option<String>,
 }
 
 /// Pedido de uma mao inicial.
@@ -659,7 +663,15 @@ fn analyze_impl(request: AnalyzeRequest) -> Result<DeckAnalysis, String> {
     let deck: core_deck::Deck = request.deck.into();
     let iterations = request.iterations.unwrap_or(DEFAULT_ITERATIONS) as usize;
 
-    let result = analysis::analyze(&deck, &db, iterations).map_err(|e| e.to_string())?;
+    // Aqui o erro e `String` e nao `JsError`, entao nao da para reusar
+    // `ler_overrides`; o caminho e o mesmo.
+    let papeis = match request.overrides.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => overrides::parse(t).map_err(|e| e.to_string())?,
+        _ => ygo_core::overrides::Overrides::new(),
+    };
+
+    let result =
+        analysis::analyze_with(&deck, &db, iterations, &papeis).map_err(|e| e.to_string())?;
     analysis_to_wasm(result)
 }
 
@@ -924,6 +936,10 @@ pub struct DeckGraphView {
 pub struct GraphRequest {
     pub deck: Deck,
     pub cards: Vec<Card>,
+    /// Correcoes manuais de papel, no formato `chave = papel` por linha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub overrides: Option<String>,
 }
 
 fn zone_slug(z: core_deck::Zone) -> &'static str {
@@ -963,7 +979,8 @@ pub fn build_graph(request: Ts<GraphRequest>) -> Result<Ts<DeckGraphView>, JsErr
     let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
     let deck: core_deck::Deck = req.deck.into();
 
-    let g = graph::build(&deck, &db);
+    let papeis = ler_overrides(&req.overrides)?;
+    let g = graph::build_with(&deck, &db, &papeis);
     let m = g.metrics();
 
     Ok(DeckGraphView {
@@ -1095,6 +1112,10 @@ pub struct VulnerabilityRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tsify(optional)]
     pub iterations: Option<u32>,
+    /// Correcoes manuais de papel, no formato `chave = papel` por linha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub overrides: Option<String>,
 }
 
 fn handtrap_slug(h: vulnerability::HandTrap) -> &'static str {
@@ -1124,7 +1145,8 @@ pub fn analyze_vulnerability(
     let req = request.to_rust()?;
     let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
     let deck: core_deck::Deck = req.deck.into();
-    let (grupos, _) = analysis::groups_from_roles(&deck, &db);
+    let papeis = ler_overrides(&req.overrides)?;
+    let (grupos, _) = analysis::groups_from_roles_with(&deck, &db, &papeis);
 
     let combo = match req.combo.as_deref().map(str::trim) {
         Some(t) if !t.is_empty() => {
@@ -1353,6 +1375,22 @@ pub struct OptimizeRequest {
     /// Perfil barato. O site usa `true`: o navegador roda sem rayon.
     #[serde(default)]
     pub fast: bool,
+    /// Correcoes manuais de papel, no formato `chave = papel` por linha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub overrides: Option<String>,
+}
+
+/// Le as correcoes de papel que vieram na requisicao.
+///
+/// Um erro aqui vira excecao de JS de proposito: diferente do combo, que o
+/// site valida a cada tecla, as correcoes chegam ja conferidas por
+/// `checkOverrides`. Se passou errado, e defeito, nao digitacao.
+fn ler_overrides(texto: &Option<String>) -> Result<ygo_core::overrides::Overrides, JsError> {
+    match texto.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => overrides::parse(t).map_err(|e| JsError::new(&e.to_string())),
+        _ => Ok(ygo_core::overrides::Overrides::new()),
+    }
 }
 
 fn stop_slug(s: optimizer::StopReason) -> &'static str {
@@ -1382,7 +1420,8 @@ pub fn optimize_deck(request: Ts<OptimizeRequest>) -> Result<Ts<OptimizationView
     let req = request.to_rust()?;
     let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
     let deck: core_deck::Deck = req.deck.into();
-    let (grupos, _) = analysis::groups_from_roles(&deck, &db);
+    let papeis = ler_overrides(&req.overrides)?;
+    let (grupos, _) = analysis::groups_from_roles_with(&deck, &db, &papeis);
 
     let mut objetivo = optimizer::Objective::new();
     if req.maximize.is_empty() && req.minimize.is_empty() {
@@ -1487,6 +1526,64 @@ pub fn optimize_deck(request: Ts<OptimizeRequest>) -> Result<Ts<OptimizationView
         final_main: r.final_main.clone(),
     }
     .into_ts()?)
+}
+
+// --- validacao das correcoes de papel ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct OverrideCheck {
+    pub ok: bool,
+    /// Quantas correcoes o texto define.
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub error: Option<String>,
+}
+
+/// A logica de [`check_overrides`], testavel em alvo nativo.
+fn checar_overrides(text: &str) -> OverrideCheck {
+    match text.trim() {
+        "" => OverrideCheck {
+            ok: true,
+            count: 0,
+            error: None,
+        },
+        t => match overrides::parse(t) {
+            Ok(o) => OverrideCheck {
+                ok: true,
+                count: o.len() as u32,
+                error: None,
+            },
+            Err(e) => OverrideCheck {
+                ok: false,
+                count: 0,
+                error: Some(e.to_string()),
+            },
+        },
+    }
+}
+
+/// Confere o texto das correcoes de papel sem analisar deck nenhum.
+///
+/// Texto vazio e valido e significa "sem correcao": o campo comeca vazio, e
+/// um campo vazio nao deve aparecer como erro.
+#[wasm_bindgen(js_name = checkOverrides)]
+pub fn check_overrides(text: &str) -> Result<Ts<OverrideCheck>, JsError> {
+    Ok(checar_overrides(text).into_ts()?)
+}
+
+/// Os papeis que uma correcao pode atribuir.
+///
+/// Mesma lista de [`combo_groups`], mas exposta a parte porque o significado
+/// e outro: ali sao grupos que uma condicao cita, aqui sao valores validos a
+/// direita do `=`.
+#[wasm_bindgen(js_name = overrideRoles)]
+pub fn override_roles() -> Vec<String> {
+    classify::Role::ALL
+        .iter()
+        .map(|r| r.label().to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1622,6 +1719,7 @@ mod tests {
             deck,
             cards,
             iterations: Some(10_000),
+            overrides: None,
         })
         .unwrap();
 
@@ -1646,6 +1744,7 @@ mod tests {
             deck,
             cards,
             iterations: Some(1_000),
+            overrides: None,
         })
         .unwrap();
 
@@ -1665,6 +1764,7 @@ mod tests {
             deck,
             cards,
             iterations: Some(1_000),
+            overrides: None,
         })
         .unwrap();
         assert_eq!(a.unknown_cards, vec![999_999]);
@@ -1677,6 +1777,7 @@ mod tests {
             deck,
             cards,
             iterations: Some(100_000),
+            overrides: None,
         })
         .unwrap();
 
@@ -1704,6 +1805,7 @@ mod tests {
             deck,
             cards,
             iterations: None,
+            overrides: None,
         })
         .unwrap();
         assert!(a.opening.iter().any(|o| o.going_first > 0.0));
@@ -1826,6 +1928,34 @@ mod tests_grafo {
         assert_eq!(g.len(), ygo_core::classify::Role::ALL.len());
         assert!(g.contains(&"starter".to_string()));
         assert!(g.contains(&"handtrap".to_string()));
+    }
+
+    #[test]
+    fn texto_vazio_de_correcoes_e_valido() {
+        // O campo comeca vazio; marcar isso como erro seria ruido constante.
+        let c = checar_overrides("   \n  ");
+        assert!(c.ok);
+        assert_eq!(c.count, 0);
+        assert!(c.error.is_none());
+    }
+
+    #[test]
+    fn correcao_invalida_nao_vira_excecao() {
+        let c = checar_overrides("8240199 = chefe");
+        assert!(!c.ok);
+        let msg = c.error.unwrap_or_default();
+        assert!(msg.contains("linha 1"), "deveria apontar a linha: {msg:?}");
+        assert!(
+            msg.contains("starter"),
+            "deveria listar os validos: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn correcao_valida_conta_as_entradas() {
+        let c = checar_overrides("# nota\n8240199 = starter\nPot of Prosperity = garnet\n");
+        assert!(c.ok, "{:?}", c.error);
+        assert_eq!(c.count, 2);
     }
 
     #[test]
