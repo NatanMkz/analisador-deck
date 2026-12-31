@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt + clippy + test + wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache de dependencias
+        uses: Swatinem/rust-cache@v2
+
+      # ygo-data usa ureq com rustls, que puxa aws-lc-sys. Esse crate compila
+      # codigo C via cmake. A imagem ubuntu-latest ja traz cmake e gcc, mas o
+      # conteudo dela muda com o tempo: o passo garante em vez de torcer.
+      - name: Garantir cmake (aws-lc-sys)
+        run: |
+          if ! command -v cmake >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
+          cmake --version
+
+      - name: Formatacao
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Testes
+        run: cargo test --workspace
+
+      # O nucleo precisa continuar compilando para WASM: e a premissa da
+      # arquitetura. Quebrar isso tem que falhar o CI, nao aparecer depois.
+      - name: Build WASM
+        run: cargo build -p ygo-wasm --target wasm32-unknown-unknown
