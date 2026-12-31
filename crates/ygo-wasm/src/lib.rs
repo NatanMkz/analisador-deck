@@ -75,8 +75,8 @@ use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
 use ygo_core::{
-    analysis, card, classify, condition, deck as core_deck, dsl, graph, hypergeom, simulation,
-    vulnerability, ydk,
+    analysis, card, classify, condition, deck as core_deck, dsl, graph, hypergeom, optimizer,
+    simulation, vulnerability, ydk,
 };
 
 /// Iteracoes de Monte Carlo quando o chamador nao pede um numero.
@@ -1271,6 +1271,224 @@ pub fn check_combo(text: &str) -> Result<Ts<ComboCheck>, JsError> {
     Ok(checar_combo(text).into_ts()?)
 }
 
+// --- otimizador ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct TermDeltaView {
+    pub label: String,
+    /// Positivo quando o termo e maximizado, negativo quando minimizado.
+    pub weight: f64,
+    pub before: f64,
+    pub after: f64,
+    pub delta: f64,
+    pub margin: f64,
+    /// `|delta| > margin`: sobreviveu ao ruido de Monte Carlo.
+    pub significant: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapView {
+    pub remove: u32,
+    pub remove_name: String,
+    pub add: u32,
+    pub add_name: String,
+    pub score_before: f64,
+    pub score_after: f64,
+    pub score_delta: f64,
+    pub score_margin: f64,
+    pub significant: bool,
+    pub iterations: u32,
+    pub terms: Vec<TermDeltaView>,
+    /// Grupos do objetivo que a troca zera. Vazio no caso comum.
+    pub emptied_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectiveTermView {
+    pub label: String,
+    /// "maximize" ou "minimize".
+    pub direction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationView {
+    pub objective: Vec<ObjectiveTermView>,
+    pub steps: Vec<SwapView>,
+    pub initial_score: f64,
+    pub final_score: f64,
+    pub score_delta: f64,
+    /// "no_improvement", "within_noise", "step_limit" ou "no_candidates".
+    pub stopped_because: String,
+    pub stop_label: String,
+    /// `true` quando trocas que zerariam um grupo do objetivo foram
+    /// descartadas em silencio — sem isto, parar cedo parece defeito.
+    pub blocked_by_emptying: bool,
+    pub final_main: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeRequest {
+    pub deck: Deck,
+    pub cards: Vec<Card>,
+    /// Condicoes a maximizar, na DSL. Vazio junto com `minimize` usa o
+    /// objetivo padrao: abrir com starter e nao comprar garnet.
+    #[serde(default)]
+    pub maximize: Vec<String>,
+    #[serde(default)]
+    pub minimize: Vec<String>,
+    /// Inclui o side deck entre as candidatas a entrar.
+    #[serde(default)]
+    pub include_side: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub steps: Option<u32>,
+    /// Aceita trocas que zeram um grupo do objetivo.
+    #[serde(default)]
+    pub allow_emptying: bool,
+    /// Perfil barato. O site usa `true`: o navegador roda sem rayon.
+    #[serde(default)]
+    pub fast: bool,
+}
+
+fn stop_slug(s: optimizer::StopReason) -> &'static str {
+    match s {
+        optimizer::StopReason::NoImprovement => "no_improvement",
+        optimizer::StopReason::WithinNoise => "within_noise",
+        optimizer::StopReason::StepLimit => "step_limit",
+        optimizer::StopReason::NoCandidates => "no_candidates",
+    }
+}
+
+fn stop_label(s: optimizer::StopReason) -> &'static str {
+    match s {
+        optimizer::StopReason::NoImprovement => "nenhuma troca vizinha melhorou o score",
+        optimizer::StopReason::WithinNoise => "o ganho restante não se distingue do ruído",
+        optimizer::StopReason::StepLimit => "bateu no teto de trocas",
+        optimizer::StopReason::NoCandidates => "não sobrou troca legal",
+    }
+}
+
+/// Procura trocas de uma copia que melhorem a consistencia.
+///
+/// E a operacao mais cara da ferramenta: avalia centenas de variantes por
+/// passo. Roda no Web Worker, e o site pede o perfil `fast`.
+#[wasm_bindgen(js_name = optimizeDeck)]
+pub fn optimize_deck(request: Ts<OptimizeRequest>) -> Result<Ts<OptimizationView>, JsError> {
+    let req = request.to_rust()?;
+    let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
+    let deck: core_deck::Deck = req.deck.into();
+    let (grupos, _) = analysis::groups_from_roles(&deck, &db);
+
+    let mut objetivo = optimizer::Objective::new();
+    if req.maximize.is_empty() && req.minimize.is_empty() {
+        objetivo = objetivo
+            .with(optimizer::ObjectiveTerm::maximize(
+                "abre com starter",
+                condition::Condition::at_least("starter", 1),
+            ))
+            .with(optimizer::ObjectiveTerm::minimize(
+                "compra garnet",
+                condition::Condition::at_least("garnet", 1),
+            ));
+    } else {
+        for t in &req.maximize {
+            let c = dsl::parse(t).map_err(|e| JsError::new(&format!("maximizar {t:?}: {e}")))?;
+            objetivo = objetivo.with(optimizer::ObjectiveTerm::maximize(t.clone(), c));
+        }
+        for t in &req.minimize {
+            let c = dsl::parse(t).map_err(|e| JsError::new(&format!("minimizar {t:?}: {e}")))?;
+            objetivo = objetivo.with(optimizer::ObjectiveTerm::minimize(t.clone(), c));
+        }
+    }
+
+    let mut cfg = if req.fast {
+        optimizer::OptimizerConfig::fast()
+    } else {
+        optimizer::OptimizerConfig::default()
+    };
+    if let Some(s) = req.steps {
+        cfg = cfg.with_max_steps(s as usize);
+    }
+    cfg.allow_emptying_groups = req.allow_emptying;
+
+    let pool: Vec<u32> = if req.include_side {
+        deck.side.clone()
+    } else {
+        Vec::new()
+    };
+
+    let opt = optimizer::Optimizer::new(&deck, &db, &grupos, &objetivo, cfg)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    let r = opt
+        .hill_climb(&pool)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+
+    let nome = |id: u32| {
+        db.get(id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("<{id}>"))
+    };
+
+    Ok(OptimizationView {
+        objective: objetivo
+            .terms
+            .iter()
+            .map(|t| ObjectiveTermView {
+                label: t.label.clone(),
+                direction: if t.weight >= 0.0 {
+                    "maximize".to_string()
+                } else {
+                    "minimize".to_string()
+                },
+            })
+            .collect(),
+        steps: r
+            .steps
+            .iter()
+            .map(|s| SwapView {
+                remove: s.swap.remove,
+                remove_name: nome(s.swap.remove),
+                add: s.swap.add,
+                add_name: nome(s.swap.add),
+                score_before: s.score_before,
+                score_after: s.score_after,
+                score_delta: s.score_delta,
+                score_margin: s.score_margin,
+                significant: s.significant(),
+                iterations: s.iterations as u32,
+                terms: s
+                    .terms
+                    .iter()
+                    .map(|t| TermDeltaView {
+                        label: t.label.clone(),
+                        weight: t.weight,
+                        before: t.before,
+                        after: t.after,
+                        delta: t.delta,
+                        margin: t.margin,
+                        significant: t.significant(),
+                    })
+                    .collect(),
+                emptied_groups: s.emptied_groups.clone(),
+            })
+            .collect(),
+        initial_score: r.initial_score,
+        final_score: r.final_score,
+        score_delta: r.score_delta(),
+        stopped_because: stop_slug(r.stopped_because).to_string(),
+        stop_label: stop_label(r.stopped_because).to_string(),
+        blocked_by_emptying: !req.allow_emptying
+            && r.stopped_because == optimizer::StopReason::NoImprovement,
+        final_main: r.final_main.clone(),
+    }
+    .into_ts()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1608,6 +1826,24 @@ mod tests_grafo {
         assert_eq!(g.len(), ygo_core::classify::Role::ALL.len());
         assert!(g.contains(&"starter".to_string()));
         assert!(g.contains(&"handtrap".to_string()));
+    }
+
+    #[test]
+    fn slugs_de_parada_sao_os_que_o_site_espera() {
+        use optimizer::StopReason as S;
+        assert_eq!(stop_slug(S::NoImprovement), "no_improvement");
+        assert_eq!(stop_slug(S::WithinNoise), "within_noise");
+        assert_eq!(stop_slug(S::StepLimit), "step_limit");
+        assert_eq!(stop_slug(S::NoCandidates), "no_candidates");
+        // O rotulo e o que a pessoa le; so precisa nao estar vazio.
+        for r in [
+            S::NoImprovement,
+            S::WithinNoise,
+            S::StepLimit,
+            S::NoCandidates,
+        ] {
+            assert!(!stop_label(r).is_empty());
+        }
     }
 
     #[test]

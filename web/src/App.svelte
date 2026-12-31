@@ -1,6 +1,7 @@
 <script lang="ts">
   import Grafo from './lib/Grafo.svelte'
   import Vulnerabilidade from './lib/Vulnerabilidade.svelte'
+  import Otimizador from './lib/Otimizador.svelte'
   import { analyzer } from './lib/analyzer'
   import { fetchCards, fetchCardsByName } from './lib/api'
   import { ROLE_COLOR, ROLE_LABEL, pct } from './lib/roles'
@@ -10,6 +11,7 @@
     Deck,
     DeckGraphView,
     VulnerabilityView,
+    OptimizationView,
     ImportNote,
   } from '../pkg/ygo_wasm'
 
@@ -30,6 +32,9 @@
    * outro combo sem reimportar nem bater na API de novo.
    */
   let cartasResolvidas: Card[] = []
+  /** O otimizador so roda quando pedido: e a conta mais cara daqui. */
+  let otimizacao = $state<OptimizationView | null>(null)
+  let otimizando = $state(false)
   let mao = $state<{ id: number; nome: string }[]>([])
   let carregando = $state(false)
   let erro = $state<string | null>(null)
@@ -110,6 +115,24 @@
     }
   }
 
+  async function otimizar(incluirSide: boolean, permitirEsvaziar: boolean) {
+    if (!deck) return
+    otimizando = true
+    erro = null
+    try {
+      otimizacao = await analyzer.optimize(
+        $state.snapshot(deck),
+        cartasResolvidas,
+        incluirSide,
+        permitirEsvaziar,
+      )
+    } catch (e) {
+      erro = e instanceof Error ? e.message : String(e)
+    } finally {
+      otimizando = false
+    }
+  }
+
   async function analisar() {
     if (!entrada.trim()) return
     carregando = true
@@ -117,6 +140,7 @@
     analise = null
     grafo = null
     vuln = null
+    otimizacao = null
     const inicio = performance.now()
 
     try {
@@ -353,6 +377,17 @@
       </div>
     {:else if calculandoVuln}
       <p class="mt-4 text-sm text-[var(--color-apagado)]">Medindo vulnerabilidade…</p>
+    {/if}
+
+    {#if analise && deck}
+      <div class="mt-4">
+        <Otimizador
+          resultado={otimizacao}
+          calculando={otimizando}
+          temSide={deck.side.length > 0}
+          onRodar={otimizar}
+        />
+      </div>
     {/if}
 
     {#if grafo && grafo.nodes.length > 0}

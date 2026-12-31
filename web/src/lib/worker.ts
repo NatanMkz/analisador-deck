@@ -16,6 +16,7 @@ import init, {
   analyzeVulnerability,
   checkCombo,
   comboGroups,
+  optimizeDeck,
   buildGraph,
   hypergeometric,
   importDeck,
@@ -33,6 +34,7 @@ import type {
   DrawOdds,
   VulnerabilityView,
   ComboCheck,
+  OptimizationView,
   ImportInfo,
   ImportOutcome,
 } from '../../pkg/ygo_wasm'
@@ -112,6 +114,30 @@ const api = {
   ): Promise<VulnerabilityView> {
     await garantirInit()
     return analyzeVulnerability({ deck, cards, iterations, combo })
+  },
+
+  /**
+   * Procura trocas de uma copia que melhorem a consistencia.
+   *
+   * A operacao mais cara daqui: avalia centenas de variantes por passo. Usa
+   * o perfil `fast` porque o build de WASM roda sem rayon, num unico nucleo.
+   */
+  async optimize(
+    deck: Deck,
+    cards: Card[],
+    includeSide: boolean,
+    allowEmptying: boolean,
+  ): Promise<OptimizationView> {
+    await garantirInit()
+    return optimizeDeck({
+      deck,
+      cards,
+      maximize: [],
+      minimize: [],
+      includeSide,
+      allowEmptying,
+      fast: true,
+    })
   },
 
   /** Monta o grafo de dependencias: quem busca, invoca ou serve de material. */

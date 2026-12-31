@@ -14,6 +14,9 @@ use ygo_core::db::CardDb;
 use ygo_core::diff::{self, Severity, ValidationReport};
 use ygo_core::dsl;
 use ygo_core::import::{self, Imported};
+use ygo_core::optimizer::{
+    Objective, ObjectiveTerm, OptimizationReport, Optimizer, OptimizerConfig, StopReason,
+};
 use ygo_core::simulation::SimulationConfig;
 use ygo_core::simulation::sample_hand;
 use ygo_core::vulnerability::{self, VulnerabilityConfig, VulnerabilityReport};
@@ -73,6 +76,39 @@ enum Command {
         /// Quantas maos simular.
         #[arg(long, default_value_t = 100_000)]
         iterations: usize,
+        /// Emitir JSON em vez de texto.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Procura trocas de uma copia que melhorem a consistencia.
+    Optimize {
+        /// Caminho da decklist.
+        deck: PathBuf,
+        /// Condicao a maximizar, na DSL. Repetivel.
+        #[arg(long)]
+        maximize: Vec<String>,
+        /// Condicao a minimizar, na DSL. Repetivel.
+        #[arg(long)]
+        minimize: Vec<String>,
+        /// Inclui as cartas do side deck entre as candidatas a entrar.
+        #[arg(long)]
+        com_side: bool,
+        /// Teto de trocas aplicadas.
+        #[arg(long, default_value_t = 5)]
+        steps: usize,
+        /// Perfil barato: menos iteracoes, resposta mais rapida.
+        #[arg(long)]
+        rapido: bool,
+        /// Semente, para reproduzir a mesma busca.
+        #[arg(long, default_value_t = 0xDEAD_BEEF)]
+        seed: u64,
+        /// Mede a mao de quem joga por segundo.
+        #[arg(long)]
+        segundo: bool,
+        /// Aceita trocas que zeram um grupo citado no objetivo.
+        #[arg(long)]
+        permitir_esvaziar: bool,
         /// Emitir JSON em vez de texto.
         #[arg(long)]
         json: bool,
@@ -162,6 +198,78 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
                 imprimir_vulnerabilidade(&r, &condicao);
+            }
+            Ok(())
+        }
+
+        Command::Optimize {
+            deck,
+            maximize,
+            minimize,
+            com_side,
+            steps,
+            rapido,
+            seed,
+            segundo,
+            permitir_esvaziar,
+            json,
+        } => {
+            let (imp, db, _) = carregar(&deck, &cli.cache, cli.offline)?;
+            imprimir_notas(&imp);
+            let parsed = imp.deck;
+
+            let (grupos, _) = analysis::groups_from_roles(&parsed, &db);
+
+            // Sem objetivo explicito, persegue exatamente os dois numeros que
+            // a ferramenta ja mostra em todo lugar: abrir com starter e nao
+            // comprar carta morta.
+            let mut objetivo = Objective::new();
+            if maximize.is_empty() && minimize.is_empty() {
+                objetivo = objetivo
+                    .with(ObjectiveTerm::maximize(
+                        "abre com starter",
+                        Condition::at_least("starter", 1),
+                    ))
+                    .with(ObjectiveTerm::minimize(
+                        "compra garnet",
+                        Condition::at_least("garnet", 1),
+                    ));
+            } else {
+                for t in &maximize {
+                    let c = dsl::parse(t).map_err(|e| format!("--maximize {t:?}: {e}"))?;
+                    objetivo = objetivo.with(ObjectiveTerm::maximize(t.clone(), c));
+                }
+                for t in &minimize {
+                    let c = dsl::parse(t).map_err(|e| format!("--minimize {t:?}: {e}"))?;
+                    objetivo = objetivo.with(ObjectiveTerm::minimize(t.clone(), c));
+                }
+            }
+
+            let mut cfg = if rapido {
+                OptimizerConfig::fast()
+            } else {
+                OptimizerConfig::default()
+            }
+            .with_seed(seed)
+            .with_max_steps(steps);
+            if segundo {
+                cfg = cfg.going_second();
+            }
+            cfg.allow_emptying_groups = permitir_esvaziar;
+
+            let pool: Vec<CardId> = if com_side {
+                parsed.side.clone()
+            } else {
+                Vec::new()
+            };
+
+            let opt = Optimizer::new(&parsed, &db, &grupos, &objetivo, cfg)?;
+            let relatorio = opt.hill_climb(&pool)?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&relatorio)?);
+            } else {
+                imprimir_otimizacao(&relatorio, &db, &objetivo, com_side, permitir_esvaziar);
             }
             Ok(())
         }
@@ -535,4 +643,96 @@ fn imprimir_vulnerabilidade(r: &VulnerabilityReport, combo: &Condition) {
         pct(n.chance_two_or_more)
     );
     println!("  copias mortas/mao:   {:.2}", n.expected_dead_copies);
+}
+
+fn imprimir_otimizacao(
+    r: &OptimizationReport,
+    db: &CardDb,
+    objetivo: &Objective,
+    com_side: bool,
+    permitir_esvaziar: bool,
+) {
+    let nome = |id: CardId| {
+        db.get(id)
+            .map(|c| c.name.as_str())
+            .unwrap_or("<desconhecida>")
+            .to_string()
+    };
+
+    titulo("Otimizacao");
+    println!("  objetivo:");
+    for t in &objetivo.terms {
+        let sinal = if t.weight >= 0.0 { "max" } else { "min" };
+        println!("    {sinal}  {}", t.label);
+    }
+    println!(
+        "  candidatas a entrar: {}",
+        if com_side {
+            "cartas do side deck"
+        } else {
+            "as que ja estao no main (ajuste de ratios)"
+        }
+    );
+
+    if !r.improved() {
+        println!(
+            "\n  Nenhuma troca melhorou o deck. {}",
+            motivo(r.stopped_because)
+        );
+        return;
+    }
+
+    titulo("Trocas aplicadas");
+    for (i, s) in r.steps.iter().enumerate() {
+        println!(
+            "  {}. -1 {}  ->  +1 {}",
+            i + 1,
+            nome(s.swap.remove),
+            nome(s.swap.add)
+        );
+        println!(
+            "     score {:+.4} (margem {:.4}, {} maos)",
+            s.score_delta, s.score_margin, s.iterations
+        );
+        for t in &s.terms {
+            // A marca separa o que sobreviveu ao ruido do que e empate: sem
+            // ela, um ganho de 0.1% com margem de 0.4% parece resultado.
+            let marca = if t.significant() { "*" } else { " " };
+            println!(
+                "     {marca} {:<22} {:>7.2}% -> {:>7.2}%  ({:+.2} pp)",
+                t.label,
+                t.before * 100.0,
+                t.after * 100.0,
+                t.delta * 100.0
+            );
+        }
+        if !s.emptied_groups.is_empty() {
+            println!("     ATENCAO: zera o grupo {}", s.emptied_groups.join(", "));
+        }
+    }
+
+    titulo("Resultado");
+    println!(
+        "  score {:.4} -> {:.4}  ({:+.4})",
+        r.initial_score,
+        r.final_score,
+        r.score_delta()
+    );
+    println!("  parou porque: {}", motivo(r.stopped_because));
+    // Sem isto, parar com uma copia de garnet ainda no deck parece bug: o
+    // otimizador recusou a troca, nao deixou de encontra-la.
+    if !permitir_esvaziar && r.stopped_because == StopReason::NoImprovement {
+        println!("  (trocas que zerariam um grupo do objetivo foram descartadas;");
+        println!("   use --permitir-esvaziar para considera-las)");
+    }
+    println!("\n  * delta maior que a margem de erro; o resto e empate estatistico.");
+}
+
+fn motivo(s: StopReason) -> &'static str {
+    match s {
+        StopReason::NoImprovement => "nenhuma troca vizinha melhorou o score",
+        StopReason::WithinNoise => "o ganho restante nao se distingue do ruido",
+        StopReason::StepLimit => "bateu no teto de trocas (--steps)",
+        StopReason::NoCandidates => "nao sobrou troca legal",
+    }
 }

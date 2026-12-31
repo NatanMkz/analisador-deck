@@ -207,6 +207,46 @@ A disputa de Normal Summon é a única das três que não é simulada: é
 hipergeométrica exata, incluindo o valor esperado de cópias mortas,
 `E[max(0, X-1)]`.
 
+## Trocas que valem a pena
+
+O comando `optimize` e a seção equivalente no site fazem busca local: trocam
+uma cópia de cada vez, enquanto o ganho sobreviver ao ruído.
+
+```console
+$ ygo optimize exemplos/blue-eyes.ydk
+
+Trocas aplicadas
+----------------
+  1. -1 Blue-Eyes White Dragon  ->  +1 Infinite Impermanence
+     score +0.1006 (margem 0.0055, 200000 maos)
+       abre com starter         74.11% ->   74.11%  (+0.00 pp)
+     * compra garnet            33.87% ->   23.81%  (-10.06 pp)
+
+Resultado
+---------
+  score 0.4024 -> 0.6149  (+0.2125)
+  parou porque: nenhuma troca vizinha melhorou o score
+  (trocas que zerariam um grupo do objetivo foram descartadas;
+   use --permitir-esvaziar para considera-las)
+```
+
+Sem pool explícito, as candidatas a entrar são as cartas que já estão no main:
+é ajuste de ratio, não construção de deck. `--com-side` traz o side para a
+disputa.
+
+Duas defesas contra ruído importam mais que a busca em si. A primeira é
+**common random numbers**: todas as variantes usam a mesma semente, então a
+diferença entre elas é a troca, não o sorteio. A segunda é a margem de erro de
+95% em cada delta, mostrada ao lado do número — o `*` no terminal e o `●` no
+site marcam o que sobreviveu. Sem isso o otimizador vira gerador de
+superstição, perseguindo ganhos de 0,1 pp que são ruído de Monte Carlo.
+
+Ele também se recusa a zerar um grupo citado no objetivo, e diz que se
+recusou. Parar com uma cópia de garnet ainda no deck parece defeito quando a
+ferramenta não explica que descartou a troca de propósito.
+
+O deck nunca é alterado: o relatório é uma sugestão.
+
 ## O grafo de dependências
 
 O site desenha quem dá acesso a quem: a seta vai de quem busca, invoca, manda
@@ -362,6 +402,9 @@ cargo run -p ygo-cli -- analyze exemplos/blue-eyes.ydk --iterations 500000 --jso
 # de que o deck morre
 cargo run -p ygo-cli -- vuln exemplos/blue-eyes.ydk
 
+# trocas que melhoram a consistencia
+cargo run -p ygo-cli -- optimize exemplos/blue-eyes.ydk --rapido
+
 # a mesma analise com outra definicao de "mao jogavel", na DSL
 cargo run -p ygo-cli -- vuln exemplos/blue-eyes.ydk --combo "starter >= 1 and consistency >= 1"
 
@@ -429,7 +472,7 @@ cache está corrompido.
 
 **CLI (`ygo-cli`):** `analyze`, `hand`, `odds`, `validate` e `diff`.
 
-**Ponte WASM (`ygo-wasm`), 24 testes:** tipos TypeScript gerados a partir dos
+**Ponte WASM (`ygo-wasm`), 28 testes:** tipos TypeScript gerados a partir dos
 structs Rust via `tsify` — nenhuma interface é mantida nas duas linguagens.
 
 **Site (`web/`):** Svelte 5 + Vite, com o WASM rodando num Web Worker. Cem mil
@@ -464,12 +507,12 @@ Nibiru é medida por proxy.
 
 ## Roadmap
 
-1. Ligar `optimizer` ao CLI e ao site. `graph` e `vulnerability` já estão
-   ligados; este continua testado no núcleo e sem interface.
-2. Override manual da classificação por arquivo, com os acertos virando teste
-   de regressão.
-3. Minerar listas de torneio para inferir sinergia por co-ocorrência.
-4. Suporte a Master Duel e a formatos antigos (banlists separadas).
+1. Override manual da classificação por arquivo, com os acertos virando teste
+   de regressão. Hoje a heurística erra e não há como corrigi-la.
+2. Minerar listas de torneio para inferir sinergia por co-ocorrência.
+3. Suporte a Master Duel e a formatos antigos (banlists separadas).
+4. Pool do otimizador vindo de fora do deck: hoje ele só rearranja o que já
+   está lá, ou o side.
 
 ---
 
