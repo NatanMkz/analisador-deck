@@ -1,0 +1,18 @@
+[package]
+name = "ygo-cli"
+description = "Interface de linha de comando do analisador de decks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ygo"
+path = "src/main.rs"
+
+[dependencies]
+ygo-core = { workspace = true }
+ygo-data = { workspace = true }
+serde_json = { workspace = true }
+clap = { version = "4", features = ["derive"] }

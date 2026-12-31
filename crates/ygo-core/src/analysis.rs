@@ -1,0 +1,294 @@
+//! A analise completa de um deck: o tipo que o CLI e, depois, o WASM devolvem.
+
+use crate::card::{CardId, Supertype};
+use crate::classify::{Classification, Role, classify};
+use crate::condition::{Condition, GroupSet};
+use crate::db::CardDb;
+use crate::deck::Deck;
+use crate::error::Result;
+use crate::simulation::{
+    HAND_GOING_FIRST, HAND_GOING_SECOND, SimulationConfig, SimulationResult, simulate_many,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Contagens estruturais do deck.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Composition {
+    pub main_size: usize,
+    pub extra_size: usize,
+    pub side_size: usize,
+    pub monsters: usize,
+    pub spells: usize,
+    pub traps: usize,
+    /// Quantas cartas do main cumprem cada papel.
+    pub by_role: BTreeMap<String, usize>,
+    /// Curva de niveis dos monstros do main.
+    pub level_curve: BTreeMap<u8, usize>,
+    /// Quantas cartas aparecem em 1, 2 e 3 copias.
+    pub copy_spread: BTreeMap<usize, usize>,
+}
+
+/// Probabilidade de abrir com cada papel, jogando primeiro e por segundo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpeningOdds {
+    pub role: String,
+    pub copies: usize,
+    pub going_first: f64,
+    pub going_second: f64,
+}
+
+/// O relatorio completo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeckAnalysis {
+    pub composition: Composition,
+    pub opening: Vec<OpeningOdds>,
+    /// Passcodes que nao foram encontrados na base.
+    pub unknown_cards: Vec<CardId>,
+    /// O veredito por carta, para o usuario poder auditar a heuristica.
+    pub classifications: BTreeMap<CardId, Classification>,
+}
+
+/// Monta os grupos nomeados a partir da classificacao automatica.
+///
+/// Todo papel vira um grupo de mesmo nome, mais um grupo `any` com o deck
+/// inteiro, util como denominador em condicoes.
+pub fn groups_from_roles(deck: &Deck, db: &CardDb) -> (GroupSet, BTreeMap<CardId, Classification>) {
+    let mut groups = GroupSet::new();
+    let mut classifications = BTreeMap::new();
+
+    // Garante que todo papel exista como grupo, mesmo vazio: assim uma
+    // condicao que cita "handtrap" num deck sem handtrap da 0%, nao erro.
+    for role in [
+        Role::Starter,
+        Role::Extender,
+        Role::HandTrap,
+        Role::Boardbreaker,
+        Role::Garnet,
+        Role::Filler,
+    ] {
+        groups.insert(role.label(), []);
+    }
+
+    for &id in &deck.main {
+        if classifications.contains_key(&id) {
+            continue;
+        }
+        if let Some(card) = db.get(id) {
+            let c = classify(card);
+            groups.add(c.role.label(), id);
+            classifications.insert(id, c);
+        }
+    }
+
+    groups.insert("any", deck.main.iter().copied());
+    (groups, classifications)
+}
+
+/// Analisa um deck de ponta a ponta.
+pub fn analyze(deck: &Deck, db: &CardDb, iterations: usize) -> Result<DeckAnalysis> {
+    let (groups, classifications) = groups_from_roles(deck, db);
+
+    let mut composition = Composition {
+        main_size: deck.main.len(),
+        extra_size: deck.extra.len(),
+        side_size: deck.side.len(),
+        ..Default::default()
+    };
+
+    for &id in &deck.main {
+        let Some(card) = db.get(id) else { continue };
+        match card.supertype {
+            Supertype::Monster => composition.monsters += 1,
+            Supertype::Spell => composition.spells += 1,
+            Supertype::Trap => composition.traps += 1,
+        }
+        if card.is_monster()
+            && let Some(level) = card.level
+        {
+            *composition.level_curve.entry(level).or_insert(0) += 1;
+        }
+    }
+
+    for (_, count) in deck.counts(crate::deck::Zone::Main) {
+        *composition.copy_spread.entry(count).or_insert(0) += 1;
+    }
+
+    for (id, c) in &classifications {
+        let copies = deck.copies_in_main(*id);
+        *composition
+            .by_role
+            .entry(c.role.label().to_string())
+            .or_insert(0) += copies;
+    }
+
+    // Uma passada de simulacao por tamanho de mao cobre todos os papeis.
+    let roles: Vec<&str> = [
+        Role::Starter,
+        Role::Extender,
+        Role::HandTrap,
+        Role::Boardbreaker,
+        Role::Garnet,
+    ]
+    .iter()
+    .map(|r| r.label())
+    .collect();
+
+    let conditions: Vec<Condition> = roles.iter().map(|r| Condition::at_least(*r, 1)).collect();
+
+    let first = run(deck, &groups, &conditions, HAND_GOING_FIRST, iterations)?;
+    let second = run(deck, &groups, &conditions, HAND_GOING_SECOND, iterations)?;
+
+    let opening = roles
+        .iter()
+        .enumerate()
+        .map(|(i, role)| OpeningOdds {
+            role: (*role).to_string(),
+            copies: groups
+                .members(role)
+                .map_or(0, |set| set.iter().map(|id| deck.copies_in_main(*id)).sum()),
+            going_first: first[i].probability,
+            going_second: second[i].probability,
+        })
+        .collect();
+
+    Ok(DeckAnalysis {
+        composition,
+        opening,
+        unknown_cards: db.missing(&deck.main),
+        classifications,
+    })
+}
+
+fn run(
+    deck: &Deck,
+    groups: &GroupSet,
+    conditions: &[Condition],
+    hand_size: usize,
+    iterations: usize,
+) -> Result<Vec<SimulationResult>> {
+    simulate_many(
+        &deck.main,
+        groups,
+        conditions,
+        SimulationConfig {
+            hand_size,
+            iterations,
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Card, Frame};
+
+    fn monstro(id: CardId, desc: &str, level: u8) -> Card {
+        Card {
+            id,
+            name: format!("Carta {id}"),
+            supertype: Supertype::Monster,
+            frame: Frame::Effect,
+            desc: desc.into(),
+            archetype: None,
+            attribute: None,
+            race: None,
+            level: Some(level),
+            atk: Some(1000),
+            def: Some(1000),
+            limit: None,
+        }
+    }
+
+    /// 3 starters, 3 garnets e 34 fillers.
+    fn cenario() -> (Deck, CardDb) {
+        let mut db = CardDb::new();
+        db.insert(monstro(1, "Add 1 monster from your Deck to your hand.", 4));
+        db.insert(monstro(2, "A plain dragon.", 8));
+        for id in 100..134 {
+            db.insert(monstro(id, "A small beast.", 3));
+        }
+
+        let mut main = vec![1, 1, 1, 2, 2, 2];
+        main.extend(100..134);
+        assert_eq!(main.len(), 40);
+
+        (
+            Deck {
+                main,
+                extra: vec![],
+                side: vec![],
+            },
+            db,
+        )
+    }
+
+    #[test]
+    fn composicao_conta_as_zonas() {
+        let (deck, db) = cenario();
+        let a = analyze(&deck, &db, 10_000).unwrap();
+        assert_eq!(a.composition.main_size, 40);
+        assert_eq!(a.composition.monsters, 40);
+        assert_eq!(a.composition.spells, 0);
+    }
+
+    #[test]
+    fn papeis_contam_copias_e_nao_cartas_distintas() {
+        let (deck, db) = cenario();
+        let a = analyze(&deck, &db, 10_000).unwrap();
+        assert_eq!(a.composition.by_role.get("starter"), Some(&3));
+        assert_eq!(a.composition.by_role.get("garnet"), Some(&3));
+    }
+
+    #[test]
+    fn odds_de_abertura_batem_com_a_hipergeometrica() {
+        let (deck, db) = cenario();
+        let a = analyze(&deck, &db, 100_000).unwrap();
+        let starter = a.opening.iter().find(|o| o.role == "starter").unwrap();
+        let exato = crate::hypergeom::chance_of_opening(40, 3, 5).unwrap();
+
+        assert_eq!(starter.copies, 3);
+        assert!(
+            (starter.going_first - exato).abs() < 0.01,
+            "simulado {:.4} vs exato {:.4}",
+            starter.going_first,
+            exato
+        );
+        assert!(starter.going_second > starter.going_first);
+    }
+
+    #[test]
+    fn copy_spread_registra_as_proporcoes() {
+        let (deck, db) = cenario();
+        let a = analyze(&deck, &db, 1_000).unwrap();
+        // Duas cartas em 3 copias, 34 cartas em 1 copia.
+        assert_eq!(a.composition.copy_spread.get(&3), Some(&2));
+        assert_eq!(a.composition.copy_spread.get(&1), Some(&34));
+    }
+
+    #[test]
+    fn carta_fora_da_base_e_reportada_e_nao_quebra() {
+        let (mut deck, db) = cenario();
+        deck.main.push(999_999);
+        let a = analyze(&deck, &db, 1_000).unwrap();
+        assert_eq!(a.unknown_cards, vec![999_999]);
+    }
+
+    #[test]
+    fn todo_papel_existe_como_grupo_mesmo_vazio() {
+        let (deck, db) = cenario();
+        let (groups, _) = groups_from_roles(&deck, &db);
+        for role in ["starter", "extender", "handtrap", "boardbreaker", "garnet"] {
+            assert!(groups.contains_group(role), "faltou o grupo {role}");
+        }
+    }
+
+    #[test]
+    fn analise_serializa_para_json() {
+        let (deck, db) = cenario();
+        let a = analyze(&deck, &db, 1_000).unwrap();
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(json.contains("composition"));
+    }
+}

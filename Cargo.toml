@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ygo-core",
+    "crates/ygo-data",
+    "crates/ygo-cli",
+    "crates/ygo-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/natanmartins/analisador-deck"
+rust-version = "1.85"
+
+[workspace.dependencies]
+ygo-core = { path = "crates/ygo-core" }
+ygo-data = { path = "crates/ygo-data" }
+ygo-wasm = { path = "crates/ygo-wasm" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+regex = "1"
+rayon = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
