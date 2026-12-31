@@ -17,7 +17,6 @@ rust-version = "1.85"
 [workspace.dependencies]
 ygo-core = { path = "crates/ygo-core" }
 ygo-data = { path = "crates/ygo-data" }
-ygo-wasm = { path = "crates/ygo-wasm" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

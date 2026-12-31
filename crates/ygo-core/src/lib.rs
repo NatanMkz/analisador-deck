@@ -50,3 +50,11 @@ pub use db::CardDb;
 pub use deck::{Deck, Zone};
 pub use error::{CoreError, Result};
 pub use simulation::{SimulationConfig, SimulationResult, simulate, simulate_many};
+
+// Reexports dos modulos novos. `dsl::parse` e `ydk::parse` ficam de fora de
+// proposito: dois `parse` na raiz seriam ambiguos na leitura, e o caminho
+// pelo modulo ja diz o que esta sendo interpretado.
+pub use diff::{DeckDiff, Finding, Severity, ValidationReport};
+pub use dsl::ParseError;
+pub use optimizer::{Objective, ObjectiveTerm, OptimizationReport, Optimizer, OptimizerConfig};
+pub use vulnerability::{VulnerabilityConfig, VulnerabilityReport, analyze_vulnerability};

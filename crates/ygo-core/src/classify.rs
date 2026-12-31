@@ -42,6 +42,10 @@ pub enum Role {
     /// Estende um combo ja iniciado: invoca a partir da mao.
     Extender,
     /// Interage no turno do oponente a partir da mao.
+    //
+    // `label()` devolve "handtrap"; sem este rename o serde diria "hand_trap",
+    // e o CLI e o site mostrariam nomes diferentes para o mesmo papel.
+    #[serde(rename = "handtrap")]
     HandTrap,
     /// Quebra um board estabelecido: remocao em massa.
     Boardbreaker,

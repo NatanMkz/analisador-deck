@@ -11,6 +11,7 @@ use ygo_core::analysis::{DeckAnalysis, analyze};
 use ygo_core::card::CardId;
 use ygo_core::db::CardDb;
 use ygo_core::deck::Deck;
+use ygo_core::diff::{self, Severity, ValidationReport};
 use ygo_core::simulation::sample_hand;
 use ygo_core::{hypergeom, ydk};
 
@@ -57,6 +58,10 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Confere a legalidade do deck e lista todos os problemas de uma vez.
+    Validate { deck: PathBuf },
+    /// Compara dois decks e mostra o que mudou.
+    Diff { antes: PathBuf, depois: PathBuf },
     /// Calcula a hipergeometrica direto, sem precisar de deck.
     Odds {
         /// Tamanho do deck.
@@ -98,6 +103,40 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
+        Command::Validate { deck } => {
+            let (parsed, db, _) = carregar(&deck, &cli.cache, cli.offline)?;
+            let relatorio = diff::validate(&parsed, &db);
+            imprimir_validacao(&relatorio);
+            // Deck ilegal faz o comando sair com erro, para dar em script.
+            if relatorio.legal {
+                Ok(())
+            } else {
+                Err("deck ilegal".into())
+            }
+        }
+
+        Command::Diff { antes, depois } => {
+            let (a, db_a, _) = carregar(&antes, &cli.cache, cli.offline)?;
+            let (b, _, _) = carregar(&depois, &cli.cache, cli.offline)?;
+            let d = diff::diff_with_db(&a, &b, &db_a);
+
+            println!("\n{} -> {}\n", antes.display(), depois.display());
+            for zona in d.zones() {
+                if zona.is_empty() {
+                    continue;
+                }
+                titulo(zona.zone.label());
+                for mudanca in zona.changes() {
+                    println!("  {mudanca}");
+                }
+            }
+            if d.is_empty() {
+                println!("  Os dois decks sao identicos.");
+            }
+            println!();
+            Ok(())
+        }
+
         Command::Hand { deck, size, seed } => {
             let (parsed, db, _) = carregar(&deck, &cli.cache, cli.offline)?;
             let mao = sample_hand(&parsed.main, size, seed);
@@ -119,11 +158,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let analise = analyze(&parsed, &db, iterations)?;
+            let validacao = diff::validate(&parsed, &db);
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&analise)?);
             } else {
-                imprimir(&analise, &db, &deck);
+                imprimir(&analise, &db, &deck, &validacao);
             }
             Ok(())
         }
@@ -168,7 +208,26 @@ fn titulo(t: &str) {
     println!("{}", "-".repeat(t.len()));
 }
 
-fn imprimir(a: &DeckAnalysis, db: &CardDb, caminho: &Path) {
+fn imprimir_validacao(r: &ValidationReport) {
+    if r.is_clean() {
+        return;
+    }
+    titulo("Legalidade");
+    for f in &r.findings {
+        let marca = match f.severity {
+            Severity::Error => "ERRO ",
+            Severity::Warning => "aviso",
+        };
+        println!("  [{marca}] {}", f.message);
+    }
+    if r.legal {
+        println!("\n  O deck e legal, mas tem {} aviso(s).", r.warning_count);
+    } else {
+        println!("\n  O deck e ILEGAL: {} erro(s).", r.error_count);
+    }
+}
+
+fn imprimir(a: &DeckAnalysis, db: &CardDb, caminho: &Path, val: &ValidationReport) {
     let c = &a.composition;
 
     println!("\n=== {} ===", caminho.display());
@@ -197,6 +256,17 @@ fn imprimir(a: &DeckAnalysis, db: &CardDb, caminho: &Path) {
     for (papel, qtd) in &c.by_role {
         println!("  {papel:<14} {qtd:>3}");
     }
+
+    if !c.level_curve.is_empty() {
+        titulo("Curva de niveis");
+        for (nivel, qtd) in &c.level_curve {
+            println!("  nivel {nivel:<2} {:<3} {}", qtd, "#".repeat(*qtd));
+        }
+    }
+
+    // A legalidade vem antes dos numeros: nao adianta analisar consistencia
+    // de um deck que nao pode ser registrado.
+    imprimir_validacao(val);
 
     titulo("Chance de abrir (jogando 1o / 2o)");
     for o in &a.opening {

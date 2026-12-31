@@ -16,48 +16,53 @@ abaixo roda dentro do navegador, sem backend.
 ## O que ele faz hoje
 
 ```console
-$ cargo run -p ygo-cli -- analyze exemplos/blue-eyes.ydk
-
 === exemplos/blue-eyes.ydk ===
 
 Composicao
 ----------
   main 40 | extra 0 | side 0
-  monstros 23 | magicas 15 | armadilhas 2
-  proporcoes: 10 carta(s) em 3x, 4 carta(s) em 2x, 2 carta(s) em 1x
+  monstros 24 | magicas 14 | armadilhas 2
+  proporcoes: 11 carta(s) em 3x, 2 carta(s) em 2x, 3 carta(s) em 1x
 
 Papeis no main deck
 -------------------
-  extender         3
-  filler          22
+  consistency      7
+  filler           8
   garnet           3
-  handtrap         3
+  handtrap        12
+  interaction      1
   starter          9
+
+Curva de niveis
+---------------
+  nivel 1  10  ##########
+  nivel 2  3   ###
+  nivel 3  3   ###
+  nivel 8  8   ########
 
 Chance de abrir (jogando 1o / 2o)
 ---------------------------------
-  starter         9x    74.15% /  80.86%
-  extender        3x    33.71% /  39.74%
-  handtrap        3x    33.61% /  39.25%
+  starter         9x    74.05% /  80.80%
+  extender        0x     0.00% /   0.00%
+  handtrap       12x    84.93% /  90.21%
   boardbreaker    0x     0.00% /   0.00%
+  consistency     7x    64.01% /  71.07%
+  interaction     1x    12.66% /  15.00%
   garnet          3x    33.89% /  39.55%
 
 Leitura
 -------
-  74.15% das maos abrem com starter jogando primeiro.
+  74.05% das maos abrem com starter jogando primeiro.
   33.89% das maos trazem ao menos um garnet (carta morta).
 
 Classificacoes de baixa confianca
 ---------------------------------
-  Infinite Impermanence                    filler
-  Maxx "C"                                 filler
-  Called by the Grave                      filler
-  Triple Tactics Talent                    filler
-  Trade-In                                 filler
-  Master with Eyes of Blue                 filler
+  Master with Eyes of Blue                 starter
   The Melody of Awakening Dragon           filler
   Blue-Eyes Chaos MAX Dragon               filler
+  Bingo Machine, Go!!!                     filler
   (a classificacao e heuristica; confira estas)
+
 ```
 
 Uma mão inicial reproduzível, para inspecionar caso a caso:
@@ -245,77 +250,78 @@ cargo build -p ygo-wasm --target wasm32-unknown-unknown
 
 ---
 
+
 ## Estado atual
 
-Honestamente: o esqueleto está de pé e é sólido, e boa parte da análise
-interessante ainda não existe.
+Tudo abaixo tem teste e foi verificado rodando, não só compilando.
 
-**Funciona, com teste:**
+**Núcleo (`ygo-core`), 221 testes:**
 
-- Parser e serializador de `.ydk`, com ida e volta preservando o deck, erro com
-  número da linha e tolerância a CRLF/comentários.
-- Modelo de deck e validação de tamanhos de zona e de limite de cópias.
+- Parser e serializador de `.ydk`, ida e volta preservando o deck, erro com
+  número da linha, tolerância a CRLF e comentários.
 - Hipergeométrica completa: `exactly`, `at_least`, `at_most`, esperança.
-- Monte Carlo com a AST de condições (`Always`, `Count`, `All`, `Any`, `Not`),
-  paralelo e determinístico, com intervalo de confiança.
-- Cliente da YGOPRODeck com cache em disco, modo offline, resolução de artes
-  alternativas (passcodes diferentes para a mesma carta) e degradação graciosa
-  quando o cache está corrompido.
-- CLI com `analyze`, `hand` e `odds`, em texto ou JSON.
+- Monte Carlo sobre a AST de condições, paralelo e determinístico por semente,
+  com intervalo de confiança. Há teste conferindo a convergência para o valor
+  exato da hipergeométrica.
+- `dsl`: parser de `(starter >= 1 AND brick <= 2) OR consistency >= 1` para a
+  AST, escrito à mão, com mensagens de erro posicionais e ida e volta exata.
+- `graph`: grafo de dependências com métricas (hubs, isolados, componentes,
+  profundidade a partir dos starters, alcance do extra deck).
+- `vulnerability`: ponto único de falha, vulnerabilidade a Ash/Droll/Nibiru/
+  Imperm e disputa de Normal Summon.
+- `optimizer`: busca local sobre trocas de uma cópia, com margem de erro para
+  não perseguir ruído de Monte Carlo.
+- `diff`: comparação entre listas e validação de legalidade com relatório
+  completo, em vez de parar no primeiro erro.
 
-**Esqueleto só, sendo implementado em paralelo agora:**
+**Dados (`ygo-data`), 14 testes:** cliente da YGOPRODeck com cache em disco,
+modo offline, resolução de artes alternativas e degradação graciosa quando o
+cache está corrompido.
 
-| módulo | o que vai ser |
-|---|---|
-| `dsl` | parser do texto `(starter >= 1 AND brick <= 2) OR …` para a AST que a simulação já aceita |
-| `graph` | grafo de dependências: aresta de A para B quando A dá acesso a B |
-| `vulnerability` | "eu morro para Droll?", disputa de Normal Summon, ponto único de falha |
-| `optimizer` | busca local sobre trocas de 1 cópia para sugerir ratios |
-| `diff` | comparação entre duas listas e validação de banlist |
-| `ygo-wasm` | a ponte em si: hoje é um arquivo com um comentário |
+**CLI (`ygo-cli`):** `analyze`, `hand`, `odds`, `validate` e `diff`.
 
-**O que mais incomoda: a classificação de cartas é heurística, e erra.**
+**Ponte WASM (`ygo-wasm`), 19 testes:** tipos TypeScript gerados a partir dos
+structs Rust via `tsify` — nenhuma interface é mantida nas duas linguagens.
 
-Não existe base de dados que diga "isto é um starter" — isso vive no
-conhecimento tácito dos jogadores. O que existe é o texto da carta, e os
-padrões de redação da Konami são consistentes o bastante para tirar proveito
-(`add 1 … from your Deck to your hand` quase sempre é busca). Mas o resultado
-é aproximado, e dá para ver os buracos na própria saída acima:
+**Site (`web/`):** Svelte 5 + Vite, com o WASM rodando num Web Worker. Cem mil
+mãos simuladas em cerca de 160 ms no navegador, sem backend.
 
-- **Maxx "C"** e **Infinite Impermanence** saem como `filler`. São duas das
-  handtraps mais jogadas do jogo. Maxx "C" escapa porque *manda* a carta da mão
-  para o cemitério em vez de *descartar*; Imperm porque ativa da mão sem usar
-  nenhuma das palavras que a tabela procura.
-- **The Melody of Awakening Dragon** sai como `filler` sendo um starter
-  clássico: o padrão de busca exige `add 1`, e ela adiciona *duas* cartas.
-- **Blue-Eyes Chaos MAX Dragon**, um monstro de ritual no main deck, sai como
-  `filler` em vez de `garnet`.
+### O que ainda incomoda
 
-Ou seja: os 74,15% de starter acima são um piso, não a verdade. Por isso toda
-classificação carrega `confidence` e a lista de razões que a produziram, e o CLI
-imprime de propósito a seção "classificações de baixa confiança" — a ferramenta
-mostra onde ela mesma não confia, em vez de apresentar um número redondo e
-torcer para ninguém conferir. A saída de override manual, mencionada na
-documentação do módulo, ainda não existe.
+**A classificação de cartas é heurística, e erra.** Não existe base de dados
+que diga "isto é um starter" — isso vive no conhecimento tácito dos jogadores.
+O que existe é o texto da carta, e os padrões de redação da Konami são
+consistentes o bastante para tirar proveito.
 
-Outras lacunas menores, para não ficarem escondidas: `validate_sizes` e
-`validate_copies` existem no núcleo mas o comando `analyze` ainda não os chama,
-então um deck de 37 cartas é analisado sem reclamação; e a curva de níveis é
-calculada e vai no JSON, mas não aparece na saída em texto.
+A bateria de regressão tem 51 cartas reais, com texto buscado da API, e acerta
+as 51. Mas isso é uma amostra escolhida a dedo: é prova de que os casos
+conhecidos não regridem, **não** uma estimativa de acurácia em deck aleatório.
+Casos que seguem errados estão documentados no módulo — entre eles `Jet
+Synchron`, cujo texto de busca é idêntico ao de um buscador imediato embora só
+dispare como material de Synchro.
+
+Por isso toda classificação carrega `confidence` e as razões que a produziram,
+e tanto o CLI quanto o site mostram a seção de baixa confiança: a ferramenta
+aponta onde ela mesma não confia, em vez de dar um número redondo e torcer para
+ninguém conferir. O override manual por arquivo ainda não existe.
+
+**Outras lacunas:** o grafo de dependências e a análise de vulnerabilidade
+existem no núcleo mas ainda não estão ligados ao CLI nem ao site; e a
+vulnerabilidade a handtraps é uma aproximação declarada, não simulação de
+regras — sem motor de regras não dá para contar invocações especiais, então
+Nibiru é medida por proxy.
 
 ---
 
 ## Roadmap
 
-1. `dsl`: o parser de condições. É o que transforma o motor de simulação, que
-   já aceita qualquer árvore booleana, em algo que o usuário consegue dirigir.
-2. Corrigir a classificação nos casos conhecidos acima e permitir override
-   manual por arquivo, com os acertos virando teste de regressão.
-3. `vulnerability` e `graph`: sair de "quantas starters eu abro" para "quando
-   isso não resolve".
-4. `ygo-wasm` + site estático: cole o `.ydk`, veja as probabilidades, nada sai
-   do navegador.
-5. `optimizer` e `diff`.
+1. Ligar `graph`, `vulnerability` e `optimizer` ao site: o grafo com
+   Cytoscape.js é a visualização que falta.
+2. Override manual da classificação por arquivo, com os acertos virando teste
+   de regressão.
+3. Publicar o site estático no GitHub Pages.
+4. Minerar listas de torneio para inferir sinergia por co-ocorrência.
+5. Suporte a Master Duel e a formatos antigos (banlists separadas).
 
 ---
 

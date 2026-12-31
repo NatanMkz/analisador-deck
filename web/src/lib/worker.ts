@@ -1,0 +1,64 @@
+/**
+ * O Web Worker que roda a analise.
+ *
+ * Existe por um motivo medido, nao por principio: `analyzeDeck` com 100 mil
+ * iteracoes leva cerca de 78 ms em release. Na thread principal isso seriam
+ * quatro quadros perdidos a cada analise, e o custo cresce linearmente com as
+ * iteracoes. Aqui, a interface continua fluida.
+ *
+ * O worker NAO faz rede: quem busca as cartas e a thread principal, e as passa
+ * prontas. Isso mantem o WASM livre de I/O, como o nucleo Rust.
+ */
+
+import * as Comlink from 'comlink'
+import init, {
+  analyzeDeck,
+  hypergeometric,
+  parseYdk,
+  sampleHand,
+  version,
+} from '../../pkg/ygo_wasm'
+import type { AnalyzeRequest, Card, Deck, DeckAnalysis, DrawOdds } from '../../pkg/ygo_wasm'
+
+let pronto: Promise<unknown> | null = null
+
+/** Inicializa o WASM uma unica vez, mesmo sob chamadas concorrentes. */
+function garantirInit(): Promise<unknown> {
+  pronto ??= init()
+  return pronto
+}
+
+const api = {
+  async version(): Promise<string> {
+    await garantirInit()
+    return version()
+  },
+
+  async parse(ydk: string): Promise<Deck> {
+    await garantirInit()
+    return parseYdk(ydk)
+  },
+
+  async analyze(deck: Deck, cards: Card[], iterations: number): Promise<DeckAnalysis> {
+    await garantirInit()
+    const req: AnalyzeRequest = { deck, cards, iterations }
+    return analyzeDeck(req)
+  },
+
+  // Recebe os passcodes do main, nao o Deck inteiro: sortear mao so olha o main.
+  async hand(main: number[], size: number, seed: number): Promise<number[]> {
+    await garantirInit()
+    // `sampleHand` devolve Uint32Array, que nao atravessa o Comlink tao bem
+    // quanto um array comum; a mao tem 5 ou 6 itens, a conversao e irrelevante.
+    return Array.from(sampleHand({ deck: main, handSize: size, seed }))
+  },
+
+  async odds(population: number, copies: number, draws: number): Promise<DrawOdds> {
+    await garantirInit()
+    return hypergeometric(population, copies, draws)
+  },
+}
+
+export type AnalyzerApi = typeof api
+
+Comlink.expose(api)

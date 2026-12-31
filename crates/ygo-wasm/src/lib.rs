@@ -150,8 +150,13 @@ pub enum Attribute {
 pub enum Role {
     Starter,
     Extender,
+    // Alinhado com `Role::label()` do nucleo, que devolve "handtrap": sem
+    // isto o site diria "hand_trap" e o CLI "handtrap" para o mesmo papel.
+    #[serde(rename = "handtrap")]
     HandTrap,
     Boardbreaker,
+    Consistency,
+    Interaction,
     Garnet,
     Filler,
 }
@@ -433,6 +438,8 @@ impl From<classify::Role> for Role {
             classify::Role::Extender => Self::Extender,
             classify::Role::HandTrap => Self::HandTrap,
             classify::Role::Boardbreaker => Self::Boardbreaker,
+            classify::Role::Consistency => Self::Consistency,
+            classify::Role::Interaction => Self::Interaction,
             classify::Role::Garnet => Self::Garnet,
             classify::Role::Filler => Self::Filler,
         }
@@ -454,6 +461,8 @@ impl Role {
             "extender" => Self::Extender,
             "handtrap" => Self::HandTrap,
             "boardbreaker" => Self::Boardbreaker,
+            "consistency" => Self::Consistency,
+            "interaction" => Self::Interaction,
             "garnet" => Self::Garnet,
             "filler" => Self::Filler,
             _ => return None,
@@ -812,6 +821,8 @@ mod tests {
             classify::Role::Extender,
             classify::Role::HandTrap,
             classify::Role::Boardbreaker,
+            classify::Role::Consistency,
+            classify::Role::Interaction,
             classify::Role::Garnet,
             classify::Role::Filler,
         ] {

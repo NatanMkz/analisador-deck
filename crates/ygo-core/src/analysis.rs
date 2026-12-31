@@ -64,6 +64,8 @@ pub fn groups_from_roles(deck: &Deck, db: &CardDb) -> (GroupSet, BTreeMap<CardId
         Role::Extender,
         Role::HandTrap,
         Role::Boardbreaker,
+        Role::Consistency,
+        Role::Interaction,
         Role::Garnet,
         Role::Filler,
     ] {
@@ -128,6 +130,8 @@ pub fn analyze(deck: &Deck, db: &CardDb, iterations: usize) -> Result<DeckAnalys
         Role::Extender,
         Role::HandTrap,
         Role::Boardbreaker,
+        Role::Consistency,
+        Role::Interaction,
         Role::Garnet,
     ]
     .iter()

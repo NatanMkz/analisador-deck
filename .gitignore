@@ -7,4 +7,4 @@ pkg/
 .DS_Store
 
 # Worktrees dos agentes
-.claude/
+.claude/worktrees/
