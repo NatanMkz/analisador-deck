@@ -1550,7 +1550,18 @@ pub fn optimize_deck(request: Ts<OptimizeRequest>) -> Result<Ts<OptimizationView
     let db: ygo_core::CardDb = req.cards.into_iter().map(card::Card::from).collect();
     let deck: core_deck::Deck = req.deck.into();
     let papeis = ler_overrides(&req.overrides)?;
-    let (grupos, _) = analysis::groups_from_roles_with(&deck, &db, &papeis);
+
+    // O pool precisa estar nos grupos, e nao so na lista de candidatas: uma
+    // condicao conta `mao ∩ grupo`, entao carta sem grupo vale zero — que em
+    // "minimize garnet" e a nota maxima. Sem isto o site trocaria um garnet
+    // por outro e anunciaria que o numero de garnets caiu.
+    let pool: Vec<u32> = if req.include_side {
+        deck.side.clone()
+    } else {
+        Vec::new()
+    };
+    let (grupos, _) =
+        analysis::groups_from_roles_with_pool(&deck, &db, &papeis, pool.iter().copied());
 
     let mut objetivo = optimizer::Objective::new();
     if req.maximize.is_empty() && req.minimize.is_empty() {
@@ -1583,12 +1594,6 @@ pub fn optimize_deck(request: Ts<OptimizeRequest>) -> Result<Ts<OptimizationView
         cfg = cfg.with_max_steps(s as usize);
     }
     cfg.allow_emptying_groups = req.allow_emptying;
-
-    let pool: Vec<u32> = if req.include_side {
-        deck.side.clone()
-    } else {
-        Vec::new()
-    };
 
     let opt = optimizer::Optimizer::new(&deck, &db, &grupos, &objetivo, cfg)
         .map_err(|e| JsError::new(&e.to_string()))?;

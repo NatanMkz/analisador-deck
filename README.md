@@ -497,6 +497,54 @@ Co-ocorrência não é causa. Duas cartas podem andar juntas por fazerem parte d
 mesmo pacote pré-montado, sem interagirem entre si. O número diz que elas
 andam juntas e com que confiança; dizer *por quê* continua sendo com você.
 
+## Cartas que não estão no deck
+
+Por padrão o otimizador só rearranja o que já está lá: ajusta ratios, não
+muda a lista. Com um pool ele passa a considerar cartas de fora.
+
+```bash
+ygo optimize deck.ydk --pool minhas-cartas.txt
+ygo optimize deck.ydk --com-side
+```
+
+O arquivo de pool é um passcode ou nome em inglês por linha, `#` comenta —
+o mesmo formato das correções de papel, sem o `= papel`. Uma chave que não
+resolve é erro, não aviso: um pool pela metade produz uma resposta plausível
+e errada, e você não teria como saber que faltou gente na disputa.
+
+As trocas que trazem carta de fora vêm marcadas `(de fora)`, porque a
+diferença entre "mexi num ratio" e "você precisa comprar esta carta" muda o
+que a sugestão custa.
+
+O limite de cópias continua valendo e conta **main, side e extra somados** —
+três cópias no side significam zero disponíveis para o main. Quando é isso
+que trava a busca, o motivo da parada diz.
+
+### O bug que isto destapou
+
+`--com-side` já existia e já estava quebrado, de um jeito que não aparecia.
+
+Os grupos eram montados só com as cartas do main. Uma condição conta
+`mão ∩ grupo`, então carta fora de todo grupo vale zero — e em
+`min compra garnet`, zero é a nota máxima. Qualquer carta de fora parecia
+perfeita, por ser invisível.
+
+Dá para ver o efeito trocando um garnet por outro. Com o bug:
+
+```
+-1 Blue-Eyes White Dragon  ->  +1 Red-Eyes Black Dragon  (de fora)
+   compra garnet   33.89% -> 23.81%  (-10.08 pp)
+```
+
+Duas cartas mortas, e a ferramenta anuncia dez pontos de melhora. Não é uma
+falha que deixa a resposta pior: é uma falha que **inventa** uma resposta
+boa, com toda a confiança. Hoje `groups_from_roles_with_pool` classifica
+também as candidatas, e a mesma troca é corretamente recusada.
+
+O site tinha o mesmo caminho pelo "incluir side deck", e foi corrigido
+junto. O site não ganhou interface de pool por arquivo: o caminho dele é o
+side deck.
+
 ## O grafo de dependências
 
 O site desenha quem dá acesso a quem: a seta vai de quem busca, invoca, manda
@@ -696,7 +744,7 @@ cargo build -p ygo-wasm --target wasm32-unknown-unknown
 
 Tudo abaixo tem teste e foi verificado rodando, não só compilando.
 
-**Núcleo (`ygo-core`), 288 testes:**
+**Núcleo (`ygo-core`), 300 testes:**
 
 - Parser e serializador de `.ydk`, ida e volta preservando o deck, erro com
   número da linha, tolerância a CRLF e comentários.
@@ -771,12 +819,12 @@ Nibiru é medida por proxy.
 
 ## Roadmap
 
-1. Minerar listas de torneio para inferir sinergia por co-ocorrência.
+1. Um corpus de listas de torneio que possa ser redistribuído. O motor de
+   co-ocorrência já existe; o que falta é fonte, não código.
 2. Suporte a Master Duel e a formatos antigos (banlists separadas).
-3. Pool do otimizador vindo de fora do deck: hoje ele só rearranja o que já
-   está lá, ou o side.
-4. Transformar as correções de papel em casos de regressão da heurística: o
-   arquivo já registra onde ela erra, falta fechar o ciclo.
+3. Interface de pool no site. Hoje o caminho dele é o side deck; o pool por
+   arquivo só existe no CLI.
+4. Mais casos de papel. Dois são uma demonstração, não uma amostra.
 
 ---
 

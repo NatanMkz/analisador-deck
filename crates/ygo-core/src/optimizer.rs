@@ -1206,4 +1206,82 @@ mod tests {
         let rel = opt.hill_climb(&[]).unwrap();
         assert!(!rel.improved());
     }
+    /// A funcionalidade inteira num teste: o deck nao tem starter nenhum, e
+    /// o unico starter do mundo esta no pool. Trazer ele e a unica melhora
+    /// possivel, entao o otimizador tem de encontra-la.
+    #[test]
+    fn pool_externo_traz_carta_que_nao_estava_no_deck() {
+        let db = base();
+        // 40 cartas sem um starter sequer.
+        let deck = deck_de(main_de_40(0, 10, 0));
+        let g = grupos();
+        let obj = objetivo_starter();
+
+        let opt = Optimizer::new(&deck, &db, &g, &obj, config_de_teste()).unwrap();
+        let r = opt.hill_climb(&[STARTER]).unwrap();
+
+        assert!(
+            r.improved(),
+            "deveria melhorar; parou por {:?}",
+            r.stopped_because
+        );
+        assert!(
+            r.final_main.contains(&STARTER),
+            "o starter do pool nao entrou no deck final"
+        );
+        assert_eq!(r.final_main.len(), 40, "o tamanho do main tem de se manter");
+    }
+
+    /// Sem pool o mesmo deck nao tem saida: ajustar ratios entre cartas que
+    /// nao sao starter nunca produz um starter.
+    #[test]
+    fn sem_pool_o_mesmo_deck_nao_tem_o_que_fazer() {
+        let db = base();
+        let deck = deck_de(main_de_40(0, 10, 0));
+        let g = grupos();
+        let obj = objetivo_starter();
+
+        let opt = Optimizer::new(&deck, &db, &g, &obj, config_de_teste()).unwrap();
+        let r = opt.hill_climb(&[]).unwrap();
+        assert!(
+            !r.final_main.contains(&STARTER),
+            "nao havia de onde tirar um starter"
+        );
+    }
+
+    /// O limite da banlist vale para quem vem de fora igual.
+    #[test]
+    fn pool_respeita_a_banlist() {
+        let db = base();
+        let deck = deck_de(main_de_40(0, 10, 0));
+        let g = {
+            let mut g = grupos();
+            // LIMITADA e semi-restrita a 1 copia e conta como starter aqui.
+            g.insert("starter", [STARTER, LIMITADA]);
+            g
+        };
+        let obj = objetivo_starter();
+        let opt = Optimizer::new(&deck, &db, &g, &obj, config_de_teste()).unwrap();
+        let r = opt.hill_climb(&[LIMITADA]).unwrap();
+        let copias = r.final_main.iter().filter(|&&c| c == LIMITADA).count();
+        assert!(
+            copias <= 1,
+            "entraram {copias} copias de uma carta limitada a 1"
+        );
+    }
+
+    /// Carta do pool que ja esta no deck nao pode gerar troca por si mesma.
+    #[test]
+    fn pool_com_carta_ja_presente_nao_gera_troca_nula() {
+        let db = base();
+        let deck = deck_de(main_de_40(3, 10, 0));
+        let g = grupos();
+        let obj = objetivo_starter();
+        let opt = Optimizer::new(&deck, &db, &g, &obj, config_de_teste()).unwrap();
+        let trocas = opt.candidate_swaps(&[STARTER]);
+        assert!(
+            trocas.iter().all(|t| t.remove != t.add),
+            "troca de uma carta por ela mesma nao faz sentido"
+        );
+    }
 }

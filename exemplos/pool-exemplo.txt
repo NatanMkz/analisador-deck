@@ -1,0 +1,12 @@
+# Cartas de fora que o otimizador pode trazer para o deck.
+# Um passcode ou um nome em ingles por linha; `#` comenta.
+#
+# Esta lista nao e uma recomendacao: e so um exemplo de formato.
+# Ponha aqui o que voce realmente tem, ou realmente compraria.
+
+Effect Veiler
+Infinite Impermanence
+Ash Blossom & Joyous Spring
+
+# Tambem da para usar o passcode, que nao depende de grafia:
+97268402   # Effect Veiler, de novo; repetida nao atrapalha

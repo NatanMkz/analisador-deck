@@ -3,7 +3,7 @@
 //! Esta camada so orquestra: le argumentos, pede dados a `ygo-data`, chama
 //! `ygo-core` e formata. Nenhuma regra de dominio mora aqui.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -177,6 +177,10 @@ de usar. A ferramenta nao baixa listas de lugar nenhum."
         /// Inclui as cartas do side deck entre as candidatas a entrar.
         #[arg(long)]
         com_side: bool,
+        /// Arquivo com cartas de fora do deck que podem entrar: um passcode
+        /// ou nome em ingles por linha, `#` comenta. Repetivel.
+        #[arg(long, value_name = "ARQUIVO")]
+        pool: Vec<PathBuf>,
         /// Teto de trocas aplicadas.
         #[arg(long, default_value_t = 5)]
         steps: usize,
@@ -496,6 +500,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             maximize,
             minimize,
             com_side,
+            pool: arquivos_pool,
             steps,
             rapido,
             seed,
@@ -508,7 +513,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let parsed = imp.deck;
 
             let papeis = carregar_papeis(cli.papeis.as_deref(), &parsed, &db)?;
-            let (grupos, _) = analysis::groups_from_roles_with(&parsed, &db, &papeis);
 
             // Sem objetivo explicito, persegue exatamente os dois numeros que
             // a ferramenta ja mostra em todo lugar: abrir com starter e nao
@@ -547,11 +551,28 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             cfg.allow_emptying_groups = permitir_esvaziar;
 
-            let pool: Vec<CardId> = if com_side {
-                parsed.side.clone()
-            } else {
-                Vec::new()
+            // O pool externo precisa das cartas na base e, principalmente,
+            // nos grupos: sem grupo a carta conta zero em qualquer condicao
+            // e a troca nunca parece melhora.
+            let (de_arquivo, db_pool) = carregar_pool(&arquivos_pool, &cli.cache, cli.offline)?;
+            let mut pool: Vec<CardId> = de_arquivo;
+            if com_side {
+                pool.extend(parsed.side.iter().copied());
+            }
+            pool.sort_unstable();
+            pool.dedup();
+
+            let db = {
+                let mut juntos = db;
+                for c in db_pool.iter() {
+                    juntos.insert(c.clone());
+                }
+                juntos
             };
+            // Regrupa com o pool dentro: `grupos` acima foi montado so com o
+            // main, e o side ja sofria disso antes de existir `--pool`.
+            let (grupos, _) =
+                analysis::groups_from_roles_with_pool(&parsed, &db, &papeis, pool.iter().copied());
 
             let opt = Optimizer::new(&parsed, &db, &grupos, &objetivo, cfg)?;
             let relatorio = opt.hill_climb(&pool)?;
@@ -559,7 +580,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&relatorio)?);
             } else {
-                imprimir_otimizacao(&relatorio, &db, &objetivo, com_side, permitir_esvaziar);
+                let de_fora: BTreeSet<CardId> = pool
+                    .iter()
+                    .copied()
+                    .filter(|id| !parsed.main.contains(id))
+                    .collect();
+                imprimir_otimizacao(&relatorio, &db, &objetivo, &de_fora, permitir_esvaziar);
             }
             Ok(())
         }
@@ -970,7 +996,8 @@ fn imprimir_otimizacao(
     r: &OptimizationReport,
     db: &CardDb,
     objetivo: &Objective,
-    com_side: bool,
+    // Candidatas que nao estavam no main; dizem se houve pool externo.
+    de_fora: &BTreeSet<CardId>,
     permitir_esvaziar: bool,
 ) {
     let nome = |id: CardId| {
@@ -988,10 +1015,10 @@ fn imprimir_otimizacao(
     }
     println!(
         "  candidatas a entrar: {}",
-        if com_side {
-            "cartas do side deck"
+        if de_fora.is_empty() {
+            "as que ja estao no main (ajuste de ratios)".to_string()
         } else {
-            "as que ja estao no main (ajuste de ratios)"
+            format!("{} carta(s) de fora, mais as do main", de_fora.len())
         }
     );
 
@@ -1005,8 +1032,15 @@ fn imprimir_otimizacao(
 
     titulo("Trocas aplicadas");
     for (i, s) in r.steps.iter().enumerate() {
+        // Marca a carta que nao estava no deck: a diferenca entre "mexi no
+        // ratio" e "comprei carta nova" muda o que a sugestao custa.
+        let marca = if de_fora.contains(&s.swap.add) {
+            "  (de fora)"
+        } else {
+            ""
+        };
         println!(
-            "  {}. -1 {}  ->  +1 {}",
+            "  {}. -1 {}  ->  +1 {}{marca}",
             i + 1,
             nome(s.swap.remove),
             nome(s.swap.add)
@@ -1054,7 +1088,9 @@ fn motivo(s: StopReason) -> &'static str {
         StopReason::NoImprovement => "nenhuma troca vizinha melhorou o score",
         StopReason::WithinNoise => "o ganho restante nao se distingue do ruido",
         StopReason::StepLimit => "bateu no teto de trocas (--steps)",
-        StopReason::NoCandidates => "nao sobrou troca legal",
+        StopReason::NoCandidates => {
+            "nao sobrou troca legal (o limite de copias conta main, side e extra juntos)"
+        }
     }
 }
 
@@ -1245,4 +1281,93 @@ fn imprimir_casos(novos: &Casos, antigos: Option<&Casos>) {
             println!("  {l}");
         }
     }
+}
+
+/// Le os arquivos de pool e resolve as cartas.
+///
+/// Uma linha e um passcode ou um nome em ingles; `#` comenta o resto da
+/// linha. Mesmo formato das correcoes de papel, sem o `= papel`, para nao
+/// haver duas sintaxes de "lista de cartas" no mesmo programa.
+///
+/// Chave que nao resolve e erro e nao aviso: um pool com metade das cartas
+/// produz uma resposta plausivel e errada, e a pessoa nao teria como saber
+/// que faltou gente na disputa.
+fn carregar_pool(
+    arquivos: &[PathBuf],
+    cache: &Path,
+    offline: bool,
+) -> Result<(Vec<CardId>, CardDb), Box<dyn std::error::Error>> {
+    if arquivos.is_empty() {
+        return Ok((Vec::new(), CardDb::default()));
+    }
+
+    let mut ids: Vec<CardId> = Vec::new();
+    let mut nomes: Vec<String> = Vec::new();
+    for arq in arquivos {
+        let txt = std::fs::read_to_string(arq)
+            .map_err(|e| format!("nao consegui ler {}: {e}", arq.display()))?;
+        for (n, linha) in txt.lines().enumerate() {
+            let chave = linha.split('#').next().unwrap_or("").trim();
+            if chave.is_empty() {
+                continue;
+            }
+            match chave.parse::<CardId>() {
+                Ok(id) => ids.push(id),
+                Err(_) => {
+                    if chave.contains('=') {
+                        return Err(format!(
+                            "{}:{}: isto parece uma correcao de papel, nao um pool. \
+                             Use `--papeis` para corrigir papel.",
+                            arq.display(),
+                            n + 1
+                        )
+                        .into());
+                    }
+                    nomes.push(chave.to_string());
+                }
+            }
+        }
+    }
+
+    let cliente = ygo_data::Client::new(cache).offline(offline);
+    let mut db = CardDb::default();
+    let mut faltaram: Vec<String> = Vec::new();
+    let mut resolvidos: Vec<CardId> = Vec::new();
+
+    if !ids.is_empty() {
+        let (d, _) = cliente.ensure_cards(&ids)?;
+        for id in &ids {
+            match d.get(*id) {
+                Some(c) => {
+                    resolvidos.push(c.id);
+                    db.insert(c.clone());
+                }
+                None => faltaram.push(format!("#{id}")),
+            }
+        }
+    }
+    if !nomes.is_empty() {
+        let (d, _) = cliente.ensure_by_names(&nomes)?;
+        for nome in &nomes {
+            match d.get_by_name(nome) {
+                Some(c) => {
+                    resolvidos.push(c.id);
+                    db.insert(c.clone());
+                }
+                None => faltaram.push(nome.clone()),
+            }
+        }
+    }
+
+    if !faltaram.is_empty() {
+        return Err(format!(
+            "pool: nao achei {}. Confira a grafia em ingles, ou use o passcode.",
+            faltaram.join(", ")
+        )
+        .into());
+    }
+
+    resolvidos.sort_unstable();
+    resolvidos.dedup();
+    Ok((resolvidos, db))
 }
