@@ -1188,6 +1188,89 @@ pub fn analyze_vulnerability(
     .into_ts()?)
 }
 
+// --- validacao de combo ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct ComboCheck {
+    pub ok: bool,
+    /// A condicao reescrita na forma canonica, quando valida.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub normalized: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub error: Option<String>,
+}
+
+/// Os nomes de grupo que uma condicao pode citar.
+///
+/// Vem daqui para o site nao manter a sua propria lista: um papel novo no
+/// nucleo aparece na ajuda sem ninguem lembrar de copiar.
+#[wasm_bindgen(js_name = comboGroups)]
+pub fn combo_groups() -> Vec<String> {
+    classify::Role::ALL
+        .iter()
+        .map(|r| r.label().to_string())
+        .collect()
+}
+
+/// A logica de [`check_combo`], separada da ponte.
+///
+/// Fica a parte porque `Ts<T>` serializa via wasm-bindgen e nao roda em alvo
+/// nativo: so desta forma o comportamento pode ser testado por `cargo test`,
+/// sem navegador no meio.
+fn checar_combo(text: &str) -> ComboCheck {
+    let texto = text.trim();
+    if texto.is_empty() {
+        return ComboCheck {
+            ok: false,
+            normalized: None,
+            error: Some("escreva uma condicao, por exemplo \"starter >= 1\"".to_string()),
+        };
+    }
+
+    let cond = match dsl::parse(texto) {
+        Ok(c) => c,
+        Err(e) => {
+            return ComboCheck {
+                ok: false,
+                normalized: None,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+
+    // Um GroupSet vazio com todos os papeis: so os nomes importam aqui.
+    let mut grupos = condition::GroupSet::new();
+    for r in classify::Role::ALL {
+        grupos.insert(r.label(), []);
+    }
+
+    if let Err(e) = cond.validate(&grupos) {
+        return ComboCheck {
+            ok: false,
+            normalized: None,
+            error: Some(e.to_string()),
+        };
+    }
+
+    ComboCheck {
+        ok: true,
+        normalized: Some(dsl::to_string(&cond)),
+        error: None,
+    }
+}
+
+/// Confere uma condicao da DSL sem rodar simulacao nenhuma.
+///
+/// Serve para dar resposta imediata enquanto a pessoa digita: analisar custa
+/// centenas de milhares de maos, validar custa um parse.
+#[wasm_bindgen(js_name = checkCombo)]
+pub fn check_combo(text: &str) -> Result<Ts<ComboCheck>, JsError> {
+    Ok(checar_combo(text).into_ts()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1488,6 +1571,43 @@ mod tests_grafo {
         assert_eq!(source_slug(S::Graveyard), "graveyard");
         assert_eq!(source_slug(S::Extra), "extra");
         assert_eq!(source_slug(S::Material), "material");
+    }
+
+    /// `check_combo` devolve dentro do `ComboCheck`, nao como erro de JS: o
+    /// site precisa distinguir "voce digitou errado" de "o WASM quebrou".
+    #[test]
+    fn combo_invalido_nao_vira_excecao() {
+        for (entrada, trecho) in [
+            ("", "escreva uma condicao"),
+            ("starter >=", "esperava um numero"),
+            ("naoexiste >= 1", "naoexiste"),
+        ] {
+            let c = checar_combo(entrada);
+            assert!(!c.ok, "{entrada:?} deveria ser invalida");
+            let msg = c.error.unwrap_or_default();
+            assert!(
+                msg.contains(trecho),
+                "{entrada:?} deveria explicar {trecho:?}, veio {msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn combo_valido_volta_normalizado() {
+        let c = checar_combo("  starter>=1   and   garnet <= 2 ");
+        assert!(c.ok, "deveria ser valida: {:?}", c.error);
+        assert_eq!(
+            c.normalized.as_deref(),
+            Some("starter >= 1 AND garnet <= 2")
+        );
+    }
+
+    #[test]
+    fn grupos_do_combo_acompanham_o_nucleo() {
+        let g = combo_groups();
+        assert_eq!(g.len(), ygo_core::classify::Role::ALL.len());
+        assert!(g.contains(&"starter".to_string()));
+        assert!(g.contains(&"handtrap".to_string()));
     }
 
     #[test]

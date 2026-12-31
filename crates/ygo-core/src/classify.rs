@@ -67,6 +67,23 @@ pub enum Role {
 }
 
 impl Role {
+    /// Todos os papeis, na ordem em que fazem sentido ser lidos.
+    ///
+    /// Existe para que a lista viva num lugar so: `analysis::groups_from_roles`
+    /// cria um grupo por papel e a validacao de condicao precisa saber quais
+    /// nomes sao legitimos. Duas copias da lista divergiriam em silencio no
+    /// dia em que um papel novo aparecesse.
+    pub const ALL: [Self; 8] = [
+        Self::Starter,
+        Self::Extender,
+        Self::HandTrap,
+        Self::Boardbreaker,
+        Self::Consistency,
+        Self::Interaction,
+        Self::Garnet,
+        Self::Filler,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Starter => "starter",
@@ -518,6 +535,29 @@ pub fn classify(card: &Card) -> Classification {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn all_lista_cada_papel_uma_vez() {
+        // Este match e proposital: se um papel novo entrar no enum, ele para
+        // de compilar e obriga quem acrescentou a olhar para `ALL`.
+        for r in Role::ALL {
+            match r {
+                Role::Starter
+                | Role::Extender
+                | Role::HandTrap
+                | Role::Boardbreaker
+                | Role::Consistency
+                | Role::Interaction
+                | Role::Garnet
+                | Role::Filler => {}
+            }
+        }
+
+        let mut vistos: Vec<&str> = Role::ALL.iter().map(|r| r.label()).collect();
+        vistos.sort_unstable();
+        vistos.dedup();
+        assert_eq!(vistos.len(), Role::ALL.len(), "papel repetido em Role::ALL");
+    }
     use super::*;
     use crate::card::{Attribute, Supertype};
 

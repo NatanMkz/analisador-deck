@@ -14,6 +14,8 @@ import * as Comlink from 'comlink'
 import init, {
   analyzeDeck,
   analyzeVulnerability,
+  checkCombo,
+  comboGroups,
   buildGraph,
   hypergeometric,
   importDeck,
@@ -30,6 +32,7 @@ import type {
   DeckGraphView,
   DrawOdds,
   VulnerabilityView,
+  ComboCheck,
   ImportInfo,
   ImportOutcome,
 } from '../../pkg/ygo_wasm'
@@ -76,6 +79,23 @@ const api = {
     return analyzeDeck(req)
   },
 
+
+  /**
+   * Confere uma condicao da DSL sem simular nada.
+   *
+   * E barato de proposito: da para chamar a cada tecla digitada, enquanto
+   * `vulnerability` custa centenas de milhares de maos.
+   */
+  async checkCombo(texto: string): Promise<ComboCheck> {
+    await garantirInit()
+    return checkCombo(texto)
+  },
+
+  /** Os nomes de grupo que uma condicao pode citar. */
+  async comboGroups(): Promise<string[]> {
+    await garantirInit()
+    return comboGroups()
+  },
 
   /**
    * Mede de que o deck morre: dependencia de carta unica, handtraps do

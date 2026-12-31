@@ -59,16 +59,7 @@ pub fn groups_from_roles(deck: &Deck, db: &CardDb) -> (GroupSet, BTreeMap<CardId
 
     // Garante que todo papel exista como grupo, mesmo vazio: assim uma
     // condicao que cita "handtrap" num deck sem handtrap da 0%, nao erro.
-    for role in [
-        Role::Starter,
-        Role::Extender,
-        Role::HandTrap,
-        Role::Boardbreaker,
-        Role::Consistency,
-        Role::Interaction,
-        Role::Garnet,
-        Role::Filler,
-    ] {
+    for role in Role::ALL {
         groups.insert(role.label(), []);
     }
 

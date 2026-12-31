@@ -194,6 +194,15 @@ que busca costumam coincidir — remover o grupo inteiro quebra a mão **por
 definição**. Droll marca 100% nesses casos, e esse 100% é teto, não medida. A
 ferramenta diz isso explicitamente em vez de deixar o número falar sozinho.
 
+O aviso não é um rótulo fixo: ele acompanha a condição. Trocando o combo para
+`handtrap >= 1`, que não depende de nenhum buscador, Ash e Droll caem de 58% e
+100% para zero e o aviso some. É exatamente por isso que a condição é
+editável, no `--combo` do CLI e num campo na própria página. A validação ali é
+instantânea porque conferir uma condição é só um parse, enquanto medi-la custa
+centenas de milhares de mãos — o erro aparece enquanto você digita, não depois
+de esperar o cálculo. Os nomes de grupo aceitos vêm do núcleo (`Role::ALL`),
+não de uma lista mantida à parte no site.
+
 A disputa de Normal Summon é a única das três que não é simulada: é
 hipergeométrica exata, incluindo o valor esperado de cópias mortas,
 `E[max(0, X-1)]`.

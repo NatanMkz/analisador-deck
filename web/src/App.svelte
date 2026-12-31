@@ -25,6 +25,11 @@
    */
   let vuln = $state<VulnerabilityView | null>(null)
   let calculandoVuln = $state(false)
+  /**
+   * As cartas resolvidas, guardadas para recalcular a vulnerabilidade com
+   * outro combo sem reimportar nem bater na API de novo.
+   */
+  let cartasResolvidas: Card[] = []
   let mao = $state<{ id: number; nome: string }[]>([])
   let carregando = $state(false)
   let erro = $state<string | null>(null)
@@ -83,6 +88,28 @@
     return cards
   }
 
+  /**
+   * Roda so a vulnerabilidade, reaproveitando o deck e as cartas ja
+   * resolvidos. Trocar o combo nao precisa reimportar nem rebaixar a API.
+   */
+  async function medirVulnerabilidade(combo?: string) {
+    if (!deck) return
+    calculandoVuln = true
+    erro = null
+    try {
+      vuln = await analyzer.vulnerability(
+        $state.snapshot(deck),
+        cartasResolvidas,
+        iteracoes,
+        combo,
+      )
+    } catch (e) {
+      erro = e instanceof Error ? e.message : String(e)
+    } finally {
+      calculandoVuln = false
+    }
+  }
+
   async function analisar() {
     if (!entrada.trim()) return
     carregando = true
@@ -94,6 +121,7 @@
 
     try {
       const cards = await importar(entrada)
+      cartasResolvidas = cards
       nomes = new Map(cards.map((c) => [c.id, c.name]))
 
       if (!deck) throw new Error('nao consegui montar o deck')
@@ -108,12 +136,7 @@
       await sortearMao()
 
       // Fora do cronometro e depois da primeira pintura, de proposito.
-      calculandoVuln = true
-      try {
-        vuln = await analyzer.vulnerability(instantaneo, cards, iteracoes)
-      } finally {
-        calculandoVuln = false
-      }
+      await medirVulnerabilidade()
     } catch (e) {
       erro = e instanceof Error ? e.message : String(e)
       analise = null
@@ -320,12 +343,16 @@
       </p>
     </section>
 
-    {#if calculandoVuln}
-      <p class="mt-4 text-sm text-[var(--color-apagado)]">Medindo vulnerabilidade…</p>
-    {:else if vuln}
+    {#if vuln}
       <div class="mt-4">
-        <Vulnerabilidade {vuln} />
+        <Vulnerabilidade
+          {vuln}
+          calculando={calculandoVuln}
+          onAplicar={(combo) => medirVulnerabilidade(combo)}
+        />
       </div>
+    {:else if calculandoVuln}
+      <p class="mt-4 text-sm text-[var(--color-apagado)]">Medindo vulnerabilidade…</p>
     {/if}
 
     {#if grafo && grafo.nodes.length > 0}
