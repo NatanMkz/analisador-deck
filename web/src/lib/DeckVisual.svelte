@@ -3,13 +3,17 @@
    * O deck como ele e olhado: as cartas, em ordem, com imagem.
    *
    * Sobre as imagens: a YGOPRODeck pede que nao se faca hotlink e que cada
-   * imagem seja puxada uma vez e guardada. Num site estatico nao da para
-   * re-hospedar, entao o que da para fazer e nao desperdicar requisicao —
-   * `cards_small` em vez da arte cheia, `loading="lazy"` para so buscar o
-   * que entra na tela, e a propria carta so aparece quando o usuario abre a
-   * secao. Nada disto some com a ressalva; veja o README.
+   * imagem seja puxada uma vez e guardada. As cartas do deck de exemplo —
+   * as unicas que todo visitante carrega — estao em public/cartas/ e saem
+   * do proprio dominio. Um deck colado pode ter carta que nao esta ali, e
+   * essa cai na YGOPRODeck: e uma vez por visitante, nao a cada visita.
+   *
+   * Para as que vem de fora vale o mesmo cuidado de antes: `cards_small` em
+   * vez da arte cheia e `loading="lazy"`, para buscar so o que entra na
+   * tela. Veja o README e scripts/baixar-imagens.mjs.
    */
   import type { Card, Deck, Frame, Supertype } from '../../pkg/ygo_wasm'
+  import { CARTAS_LOCAIS } from './cartas-locais'
 
   let { deck, cards }: { deck: Deck; cards: Card[] } = $props()
 
@@ -79,8 +83,19 @@
   const side = $derived(ordenar(deck.side))
 
   function imagem(id: number): string {
-    return `https://images.ygoprodeck.com/images/cards_small/${id}.jpg`
+    return CARTAS_LOCAIS.has(id)
+      ? `${import.meta.env.BASE_URL}cartas/${id}.jpg`
+      : `https://images.ygoprodeck.com/images/cards_small/${id}.jpg`
   }
+
+  /** Quantas cartas desta tela ainda precisam sair da YGOPRODeck. */
+  const deFora = $derived(
+    new Set(
+      [...deck.main, ...deck.extra, ...deck.side].filter(
+        (id) => !CARTAS_LOCAIS.has(id),
+      ),
+    ).size,
+  )
 
   /** Resolve aqui para o template nao precisar de `{@const}` no laco. */
   function montar(titulo: string, ids: number[], detalhe = '') {
@@ -105,8 +120,9 @@
 <section class="rounded border border-[var(--color-borda)] bg-[var(--color-painel)] p-4">
   <h2 class="mb-1 text-lg font-semibold">As cartas</h2>
   <p class="mb-4 text-xs text-[var(--color-apagado)]">
-    Imagens da YGOPRODeck, carregadas sob demanda. O número no canto marca o
-    limite da banlist.
+    {deFora === 0
+      ? 'Imagens servidas deste site. O número no canto marca o limite da banlist.'
+      : `${deFora} ${deFora === 1 ? 'carta vem' : 'cartas vêm'} da YGOPRODeck, carregada${deFora === 1 ? '' : 's'} sob demanda. O número no canto marca o limite da banlist.`}
   </p>
 
   {#each zonas as zona (zona.titulo)}
