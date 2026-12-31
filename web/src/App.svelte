@@ -254,7 +254,6 @@
     class="rounded-lg border border-[var(--color-borda)] bg-[var(--color-painel)] p-4"
     ondragover={(e) => e.preventDefault()}
     ondrop={aoSoltar}
-    role="region"
     aria-label="Entrada do deck"
   >
     <textarea
@@ -362,14 +361,12 @@
   {/if}
 
   {#if analise}
-    {@const c = analise.composition}
-
     <section class="mt-6 grid gap-4 sm:grid-cols-3">
       <div class="rounded-lg border border-[var(--color-borda)] bg-[var(--color-painel)] p-4">
         <h2 class="mb-2 text-sm font-semibold text-[var(--color-apagado)]">Composição</h2>
-        <p class="tabular text-2xl font-bold">{c.mainSize}</p>
+        <p class="tabular text-2xl font-bold">{analise.composition.mainSize}</p>
         <p class="text-sm text-[var(--color-apagado)]">
-          {c.monsters} monstros · {c.spells} mágicas · {c.traps} armadilhas
+          {analise.composition.monsters} monstros · {analise.composition.spells} mágicas · {analise.composition.traps} armadilhas
         </p>
       </div>
 
