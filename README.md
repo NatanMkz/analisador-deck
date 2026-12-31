@@ -151,6 +151,36 @@ posterior à da impressão original. Numa consulta por `id` a própria API já
 filtra as artes, então quem escreveu um passcode específico no `.ydk` continua
 com ele.
 
+## O deck como ele é olhado
+
+Depois de ler a lista, o site mostra as cartas: main deck agrupado em
+monstros, mágicas e armadilhas, extra deck agrupado por moldura (fusion,
+synchro, xyz, link) e side deck, cada um com a contagem. O selo no canto
+aparece só quando a banlist restringe — um "3" em 90% das cartas não
+informaria nada.
+
+A ordenação é estável e usa a primeira aparição de cada passcode como critério
+secundário. Isso mantém as cópias lado a lado sem ordenar por nome, preservando
+a ordem em que você montou o deck. Um passcode que a base não conheceu aparece
+como lacuna tracejada, em vez de sumir e virar só um número a menos lá embaixo.
+
+### A ressalva sobre as imagens
+
+As imagens vêm de `images.ygoprodeck.com`, e o guia da API pede, com todas as
+letras, que não se faça hotlink: *"Please download and re-host the images
+yourself"*, sob pena de bloqueio de IP, e *"only pull an image once and then
+store it locally"*.
+
+Num site estático no GitHub Pages não há onde re-hospedar — não existe
+servidor. O que dá para fazer, e está feito, é não desperdiçar requisição:
+usa-se `cards_small` em vez da arte cheia, com `loading="lazy"`, então o
+navegador busca só o que entra na tela, no máximo seis por vez, e guarda no
+próprio cache entre visitas.
+
+Isso atende o espírito do pedido, não a letra. Quem for usar isto em algo com
+tráfego de verdade precisa baixar as imagens e servi-las do próprio domínio.
+As imagens são copyright 4K Media / Konami.
+
 ## Quando a heurística erra
 
 A classificação por papel é heurística: lê o texto da carta e chuta. Acerta
@@ -511,6 +541,9 @@ Tudo abaixo tem teste e foi verificado rodando, não só compilando.
   completo, em vez de parar no primeiro erro.
 - `overrides`: correção manual da classificação, com erro apontando a linha e
   aviso para entrada que não casou com nenhuma carta.
+
+O site também desenha o deck com as imagens das cartas; a ressalva sobre
+hotlink está em [O deck como ele é olhado](#o-deck-como-ele-é-olhado).
 
 **Dados (`ygo-data`), 17 testes:** cliente da YGOPRODeck com cache em disco,
 modo offline, resolução de artes alternativas e degradação graciosa quando o

@@ -3,6 +3,7 @@
   import Vulnerabilidade from './lib/Vulnerabilidade.svelte'
   import Otimizador from './lib/Otimizador.svelte'
   import Papeis from './lib/Papeis.svelte'
+  import DeckVisual from './lib/DeckVisual.svelte'
   import { analyzer } from './lib/analyzer'
   import { fetchCards, fetchCardsByName } from './lib/api'
   import { ROLE_COLOR, ROLE_LABEL, pct } from './lib/roles'
@@ -32,7 +33,13 @@
    * As cartas resolvidas, guardadas para recalcular a vulnerabilidade com
    * outro combo sem reimportar nem bater na API de novo.
    */
-  let cartasResolvidas: Card[] = []
+  /**
+   * Precisa ser `$state` porque vai para um componente no template: sem isto
+   * trocar de deck nao redesenharia as cartas. Em compensacao vira Proxy, e
+   * Proxy nao sobrevive ao structured clone — toda ida ao worker passa por
+   * `$state.snapshot`, igual ao `deck`.
+   */
+  let cartasResolvidas = $state<Card[]>([])
   /**
    * Correcoes manuais de papel, aplicadas a tudo que depende de papel.
    * String vazia significa "so a heuristica".
@@ -111,7 +118,7 @@
     try {
       vuln = await analyzer.vulnerability(
         $state.snapshot(deck),
-        cartasResolvidas,
+        $state.snapshot(cartasResolvidas),
         iteracoes,
         combo,
         papeis,
@@ -130,7 +137,7 @@
     try {
       otimizacao = await analyzer.optimize(
         $state.snapshot(deck),
-        cartasResolvidas,
+        $state.snapshot(cartasResolvidas),
         incluirSide,
         permitirEsvaziar,
         papeis,
@@ -311,6 +318,17 @@
       <p class="mt-3 text-sm text-[var(--color-apagado)]">Lido como {origem}.</p>
     {/if}
   </section>
+
+  <!--
+    As cartas vem logo depois da entrada, antes dos numeros: e a confirmacao
+    visual de que a lista foi lida do jeito certo. Um passcode que nao
+    resolveu aparece aqui como lacuna, nao como um numero a menos la embaixo.
+  -->
+  {#if deck && analise}
+    <div class="mt-6">
+      <DeckVisual {deck} cards={cartasResolvidas} />
+    </div>
+  {/if}
 
   {#if analise}
     {@const c = analise.composition}
