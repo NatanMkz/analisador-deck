@@ -48,6 +48,9 @@
     material: '#6e7681',
   }
 
+  /** Cor so dos pares medidos: nao e papel nem tipo de acesso, e outra coisa. */
+  const COR_MEDIDA = '#2dd4bf'
+
   /**
    * Parametros do layout, num lugar so para o botao Reorganizar nao divergir
    * do desenho inicial.
@@ -77,6 +80,13 @@
     material: 'serve de material',
   }
 
+  /**
+   * Os pares medidos comecam ligados quando ha tabela: esconder por padrao o
+   * que foi medido, mantendo o que foi inferido do texto, inverteria a
+   * confianca que cada camada merece.
+   */
+  let mostrarMedidos = $state(true)
+
   const nos = $derived(grafo.nodes.filter((n) => mostrarExtra || n.zone !== 'extra'))
 
   const visiveis = $derived(new Set(nos.map((n) => n.id)))
@@ -90,6 +100,21 @@
       (e) => e.confidence >= confianca && visiveis.has(e.from) && visiveis.has(e.to),
     ),
   )
+
+  const corpus = $derived(grafo.corpus ?? null)
+
+  /**
+   * Pares da tabela que existem neste deck, independente do interruptor: e
+   * isto que a linha de procedencia descreve. Ela fala da tabela, nao do
+   * filtro, senao desligar a camada faria a tela dizer "0 pares medidos em
+   * 60 decks", que soa como tabela vazia.
+   */
+  const medidosNoDeck = $derived(
+    grafo.measured.filter((m) => visiveis.has(m.a) && visiveis.has(m.b)),
+  )
+
+  /** O que vai para a tela. Mesma regra das arestas, mais o interruptor. */
+  const medidos = $derived(mostrarMedidos ? medidosNoDeck : [])
 
   const porId = $derived(new Map(grafo.nodes.map((n) => [n.id, n])))
 
@@ -141,7 +166,23 @@
       },
     }))
 
-    return [...ns, ...es]
+    // Pares medidos: sem seta, porque co-ocorrencia nao tem direcao, e
+    // tracejados para nao se confundirem com caminho de acesso. Quem olha
+    // tem de conseguir dizer "isto foi lido no texto" ou "isto foi contado
+    // em decks" sem recorrer a legenda.
+    const ms: ElementDefinition[] = medidos.map((m, i) => ({
+      data: {
+        id: `m${i}`,
+        source: String(m.a),
+        target: String(m.b),
+        // Lift 1,5 fica fino, lift 6 ou mais fica cheio; acima disso o
+        // traco so engordaria sem acrescentar informacao.
+        largura: 1 + Math.min((m.lift - 1.5) / 4.5, 1) * 3,
+      },
+      classes: 'medida',
+    }))
+
+    return [...ns, ...es, ...ms]
   }
 
   async function montar() {
@@ -206,6 +247,18 @@
           },
         },
         {
+          selector: 'edge.medida',
+          style: {
+            width: 'data(largura)',
+            'line-color': COR_MEDIDA,
+            'line-style': 'dashed',
+            'line-dash-pattern': [4, 4],
+            'target-arrow-shape': 'none',
+            'curve-style': 'bezier',
+            opacity: 0.55,
+          },
+        },
+        {
           selector: 'node:selected',
           style: { 'border-width': 3, 'border-color': '#e6edf3', 'border-style': 'solid' },
         },
@@ -266,6 +319,7 @@
     void grafo
     void confianca
     void mostrarExtra
+    void mostrarMedidos
     if (container) void montar()
     return () => {
       // Invalida qualquer montagem ainda em voo antes de soltar a instancia.
@@ -314,6 +368,13 @@
       <input type="checkbox" bind:checked={mostrarExtra} />
       Extra deck
     </label>
+
+    {#if grafo.corpus}
+      <label class="flex items-center gap-2 text-sm">
+        <input type="checkbox" bind:checked={mostrarMedidos} />
+        Pares medidos
+      </label>
+    {/if}
 
     <div class="flex items-center gap-1">
       <button
@@ -453,6 +514,30 @@
       </span>
     {/each}
 
+    {#if medidosNoDeck.length > 0}
+      <span class="flex items-center gap-1">
+        <span
+          class="inline-block h-0 w-4"
+          style:border-top="2px dashed {COR_MEDIDA}"
+        ></span>
+        medido em decks
+      </span>
+    {/if}
+
     <span class="ml-auto">Seta vai de quem dá acesso para quem é acessado.</span>
   </footer>
+
+  {#if corpus}
+    <p class="border-t border-[var(--color-borda)] px-4 py-3 text-xs text-[var(--color-apagado)]">
+      {medidosNoDeck.length}
+      {medidosNoDeck.length === 1
+        ? 'par deste deck foi medido'
+        : 'pares deste deck foram medidos'}
+      em {corpus.size} decks{corpus.label ? ` (${corpus.label})` : ''}, de {corpus.pairsTested.toLocaleString(
+        'pt-BR',
+      )}
+      pares examinados, com q ≤ {corpus.maxQ} e lift ≥ {corpus.minLift}. O traço tracejado não tem direção:
+      diz que as duas andam juntas, não que uma leva à outra — e andar junto não é causa.
+    </p>
+  {/if}
 </section>

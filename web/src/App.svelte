@@ -6,7 +6,9 @@
   import DeckVisual from './lib/DeckVisual.svelte'
   import { analyzer } from './lib/analyzer'
   import { fetchCards, fetchCardsByName } from './lib/api'
+  import { carregarSinergia } from './lib/sinergia'
   import { ROLE_COLOR, ROLE_LABEL, pct } from './lib/roles'
+  import type { SynergyTableInput } from '../pkg/ygo_wasm'
   import type {
     Card,
     DeckAnalysis,
@@ -52,6 +54,12 @@
   let mao = $state<{ id: number; nome: string }[]>([])
   let carregando = $state(false)
   let erro = $state<string | null>(null)
+  /**
+   * Problema com a tabela de sinergia. Fica separado de `erro` porque nao
+   * impede nada: o deck e analisado igual, so falta uma camada do grafo.
+   * Tratar como erro de verdade esconderia a analise por causa de um extra.
+   */
+  let avisoSinergia = $state<string | null>(null)
   let duracao = $state(0)
 
   /** O deck ja resolvido, para nao reinterpretar o texto a cada mao sorteada. */
@@ -182,7 +190,7 @@
       // Uma copia so do snapshot serve para as duas chamadas.
       const instantaneo = $state.snapshot(deck)
       analise = await analyzer.analyze(instantaneo, cards, iteracoes, papeis)
-      grafo = await analyzer.graph(instantaneo, cards, papeis)
+      grafo = await analyzer.graph(instantaneo, cards, papeis, await tabelaSinergia())
       duracao = Math.round(performance.now() - inicio)
       await sortearMao()
 
@@ -193,6 +201,21 @@
       analise = null
     } finally {
       carregando = false
+    }
+  }
+
+  /**
+   * A tabela de sinergia, ou nada. Falha aqui vira aviso, nunca erro: sem
+   * tabela o site e o que sempre foi.
+   */
+  async function tabelaSinergia(): Promise<SynergyTableInput | undefined> {
+    try {
+      const t = await carregarSinergia()
+      avisoSinergia = null
+      return t ?? undefined
+    } catch (e) {
+      avisoSinergia = e instanceof Error ? e.message : String(e)
+      return undefined
     }
   }
 
@@ -324,6 +347,14 @@
     visual de que a lista foi lida do jeito certo. Um passcode que nao
     resolveu aparece aqui como lacuna, nao como um numero a menos la embaixo.
   -->
+  {#if avisoSinergia}
+    <p
+      class="mt-4 rounded-lg border border-[var(--color-interaction)] bg-[var(--color-painel)] p-3 text-sm text-[var(--color-interaction)]"
+    >
+      A tabela de sinergia foi ignorada: {avisoSinergia}. O resto da análise não depende dela.
+    </p>
+  {/if}
+
   {#if deck && analise}
     <div class="mt-6">
       <DeckVisual {deck} cards={cartasResolvidas} />

@@ -8,3 +8,7 @@ pkg/
 
 # Worktrees dos agentes
 .claude/worktrees/
+
+# Tabela de sinergia: e gerada do corpus de cada um, e o corpus nao e nosso.
+# Quem quiser publicar a sua, apague esta linha.
+/web/public/sinergia.json

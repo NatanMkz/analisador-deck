@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use ygo_core::analysis::{self, DeckAnalysis};
 use ygo_core::card::CardId;
 use ygo_core::condition::Condition;
-use ygo_core::cooccurrence::{self, Corpus, SynergyConfig, SynergyReport, Veredito};
+use ygo_core::cooccurrence::{self, Corpus, SynergyConfig, SynergyReport, SynergyTable, Veredito};
 use ygo_core::db::CardDb;
 use ygo_core::diff::{self, Severity, ValidationReport};
 use ygo_core::dsl;
@@ -113,6 +113,14 @@ de usar. A ferramenta nao baixa listas de lugar nenhum."
         /// Saida em JSON
         #[arg(long)]
         json: bool,
+
+        /// Grava a tabela para o site consumir (ex.: web/public/sinergia.json)
+        #[arg(long, value_name = "ARQUIVO")]
+        exportar: Option<PathBuf>,
+
+        /// Nome do corpus, mostrado no site junto com os numeros
+        #[arg(long, value_name = "TEXTO")]
+        rotulo: Option<String>,
     },
 
     Vuln {
@@ -224,6 +232,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             min_lift,
             max_pares,
             json,
+            exportar,
+            rotulo,
         } => {
             let arquivos = achar_ydk(&diretorio)?;
             if arquivos.is_empty() {
@@ -258,6 +268,30 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("{} arquivo(s) ignorado(s):", ilegiveis.len());
                 for i in &ilegiveis {
                     eprintln!("  {i}");
+                }
+            }
+
+            if let Some(destino) = &exportar {
+                let t = SynergyTable::from_report(&r, &cfg, rotulo.clone());
+                if let Some(pai) = destino.parent()
+                    && !pai.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(pai)?;
+                }
+                std::fs::write(destino, serde_json::to_string_pretty(&t)?)
+                    .map_err(|e| format!("nao consegui gravar {}: {e}", destino.display()))?;
+                eprintln!(
+                    "{} par(es) gravado(s) em {} (corpus de {} decks).",
+                    t.pairs.len(),
+                    destino.display(),
+                    t.corpus_size
+                );
+                // Exportar uma tabela vazia e silenciosamente inutil: o site
+                // carrega, nao desenha nada e a pessoa procura o erro no site.
+                if t.pairs.is_empty() {
+                    eprintln!(
+                        "AVISO: a tabela esta vazia; o site nao vai mostrar sinergia nenhuma."
+                    );
                 }
             }
 

@@ -33,6 +33,7 @@ import type {
   Deck,
   DeckAnalysis,
   DeckGraphView,
+  SynergyTableInput,
   DrawOdds,
   VulnerabilityView,
   ComboCheck,
@@ -163,9 +164,14 @@ const api = {
   },
 
   /** Monta o grafo de dependencias: quem busca, invoca ou serve de material. */
-  async graph(deck: Deck, cards: Card[], overrides?: string): Promise<DeckGraphView> {
+  async graph(
+    deck: Deck,
+    cards: Card[],
+    overrides?: string,
+    synergy?: SynergyTableInput,
+  ): Promise<DeckGraphView> {
     await garantirInit()
-    return buildGraph({ deck, cards, overrides })
+    return buildGraph({ deck, cards, overrides, synergy })
   },
   // Recebe os passcodes do main, nao o Deck inteiro: sortear mao so olha o main.
   async hand(main: number[], size: number, seed: number): Promise<number[]> {

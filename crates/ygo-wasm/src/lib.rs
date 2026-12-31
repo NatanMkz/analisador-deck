@@ -75,8 +75,8 @@ use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
 use ygo_core::{
-    analysis, card, classify, condition, deck as core_deck, dsl, graph, hypergeom, optimizer,
-    overrides, simulation, vulnerability, ydk,
+    analysis, card, classify, condition, cooccurrence, deck as core_deck, dsl, graph, hypergeom,
+    optimizer, overrides, simulation, vulnerability, ydk,
 };
 
 /// Iteracoes de Monte Carlo quando o chamador nao pede um numero.
@@ -929,6 +929,36 @@ pub struct DeckGraphView {
     /// Passcodes do deck que nao estavam na base.
     pub unknown: Vec<u32>,
     pub metrics: GraphMetricsView,
+    /// Pares medidos num corpus, separados das arestas de acesso.
+    pub measured: Vec<MeasuredView>,
+    /// Procedencia da tabela, para a tela poder dizer de onde isto saiu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub corpus: Option<CorpusView>,
+}
+
+/// Um par medido, como o site desenha.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasuredView {
+    pub a: u32,
+    pub b: u32,
+    pub lift: f64,
+    pub q_value: f64,
+    pub decks_both: u32,
+}
+
+/// De onde vieram os numeros medidos.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct CorpusView {
+    pub size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub label: Option<String>,
+    pub pairs_tested: u32,
+    pub max_q: f64,
+    pub min_lift: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
@@ -940,6 +970,83 @@ pub struct GraphRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tsify(optional)]
     pub overrides: Option<String>,
+    /// Tabela de sinergia exportada pelo CLI, ja passada por `JSON.parse`.
+    ///
+    /// Estrutura, e nao texto, para nao arrastar `serde_json` para dentro do
+    /// wasm so para reler o que o navegador ja leu. A validacao de versao
+    /// continua aqui, no Rust, e nao do lado do site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub synergy: Option<SynergyTableInput>,
+}
+
+/// A tabela como ela chega do arquivo.
+///
+/// Os nomes sao os que `ygo sinergia --exportar` grava, em snake_case, e nao
+/// os camelCase do resto desta API. Isto aqui nao e API do site: e o esquema
+/// de um arquivo que outro programa escreveu, e renomear de um lado so foi
+/// exatamente o bug que `tabela_do_core_e_lida_aqui` existe para pegar.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+pub struct SynergyTableInput {
+    pub version: u32,
+    pub corpus_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub corpus_label: Option<String>,
+    pub cards_considered: u32,
+    pub pairs_tested: u32,
+    pub max_q: f64,
+    pub min_lift: f64,
+    pub pairs: Vec<MeasuredLinkFile>,
+}
+
+/// Um par como ele esta no arquivo.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+pub struct MeasuredLinkFile {
+    pub a: u32,
+    pub b: u32,
+    pub lift: f64,
+    pub q_value: f64,
+    pub decks_both: usize,
+}
+
+/// Converte a tabela recebida, recusando o que nao entende.
+///
+/// Recusar e melhor que adivinhar: uma tabela de versao futura pode ter
+/// outro significado para os mesmos campos, e desenhar sinergia errada e
+/// pior que nao desenhar nenhuma.
+fn ler_sinergia(
+    bruto: &Option<SynergyTableInput>,
+) -> Result<Option<cooccurrence::SynergyTable>, String> {
+    let Some(t) = bruto else { return Ok(None) };
+    if t.version != cooccurrence::TABLE_VERSION {
+        return Err(format!(
+            "tabela de sinergia na versao {}; esta build le a versao {}. \
+             Gere de novo com `ygo sinergia --exportar`.",
+            t.version,
+            cooccurrence::TABLE_VERSION
+        ));
+    }
+    Ok(Some(cooccurrence::SynergyTable {
+        version: t.version,
+        corpus_size: t.corpus_size as usize,
+        corpus_label: t.corpus_label.clone(),
+        cards_considered: t.cards_considered as usize,
+        pairs_tested: t.pairs_tested as usize,
+        max_q: t.max_q,
+        min_lift: t.min_lift,
+        pairs: t
+            .pairs
+            .iter()
+            .map(|p| cooccurrence::MeasuredLink {
+                a: p.a,
+                b: p.b,
+                lift: p.lift,
+                q_value: p.q_value,
+                decks_both: p.decks_both,
+            })
+            .collect(),
+    }))
 }
 
 fn zone_slug(z: core_deck::Zone) -> &'static str {
@@ -980,10 +1087,32 @@ pub fn build_graph(request: Ts<GraphRequest>) -> Result<Ts<DeckGraphView>, JsErr
     let deck: core_deck::Deck = req.deck.into();
 
     let papeis = ler_overrides(&req.overrides)?;
-    let g = graph::build_with(&deck, &db, &papeis);
+    let tabela = ler_sinergia(&req.synergy).map_err(|e| JsError::new(&e))?;
+    let g = match &tabela {
+        Some(t) => graph::build_with_synergy(&deck, &db, &papeis, t),
+        None => graph::build_with(&deck, &db, &papeis),
+    };
     let m = g.metrics();
 
     Ok(DeckGraphView {
+        measured: g
+            .measured
+            .iter()
+            .map(|p| MeasuredView {
+                a: p.a,
+                b: p.b,
+                lift: p.lift,
+                q_value: p.q_value,
+                decks_both: p.decks_both as u32,
+            })
+            .collect(),
+        corpus: tabela.as_ref().map(|t| CorpusView {
+            size: t.corpus_size as u32,
+            label: t.corpus_label.clone(),
+            pairs_tested: t.pairs_tested as u32,
+            max_q: t.max_q,
+            min_lift: t.min_lift,
+        }),
         nodes: g
             .nodes
             .iter()
@@ -1998,5 +2127,93 @@ mod tests_grafo {
         assert_eq!(zone_slug(Zone::Main), "main");
         assert_eq!(zone_slug(Zone::Extra), "extra");
         assert_eq!(zone_slug(Zone::Side), "side");
+    }
+}
+
+#[cfg(test)]
+mod testes_sinergia_bridge {
+    use super::*;
+
+    fn tabela(version: u32) -> SynergyTableInput {
+        SynergyTableInput {
+            version,
+            corpus_size: 120,
+            corpus_label: Some("meus decks".into()),
+            cards_considered: 50,
+            pairs_tested: 1225,
+            max_q: 0.05,
+            min_lift: 1.5,
+            pairs: vec![MeasuredLinkFile {
+                a: 1,
+                b: 2,
+                lift: 3.0,
+                q_value: 0.001,
+                decks_both: 40,
+            }],
+        }
+    }
+
+    /// O contrato que faltava: o que o core grava tem de ser lido aqui.
+    ///
+    /// Sem este teste, renomear um campo de um lado so compila nos dois
+    /// crates e quebra apenas no navegador, com "missing field qValue" —
+    /// que foi exatamente o que aconteceu.
+    #[test]
+    fn tabela_do_core_e_lida_aqui() {
+        use ygo_core::cooccurrence::{MeasuredLink, SynergyTable, TABLE_VERSION};
+        let original = SynergyTable {
+            version: TABLE_VERSION,
+            corpus_size: 60,
+            corpus_label: Some("corpus de teste".into()),
+            cards_considered: 46,
+            pairs_tested: 1035,
+            max_q: 0.05,
+            min_lift: 1.5,
+            pairs: vec![MeasuredLink {
+                a: 10045474,
+                b: 14558127,
+                lift: 2.0,
+                q_value: 1.5e-16,
+                decks_both: 30,
+            }],
+        };
+        let json = serde_json::to_string(&original).expect("core deveria serializar");
+
+        let lido: SynergyTableInput = serde_json::from_str(&json)
+            .unwrap_or_else(|e| panic!("a ponte nao le o que o core grava: {e}\nJSON: {json}"));
+
+        // E os valores tem de sobreviver a ida e volta, nao so os nomes.
+        let convertido = ler_sinergia(&Some(lido))
+            .expect("versao corrente deveria passar")
+            .expect("deveria vir tabela");
+        assert_eq!(convertido, original, "a tabela mudou no caminho");
+    }
+
+    #[test]
+    fn sem_tabela_nao_e_erro() {
+        assert!(ler_sinergia(&None).expect("nao deveria falhar").is_none());
+    }
+
+    #[test]
+    fn versao_conhecida_passa_e_preserva_os_numeros() {
+        let t = ler_sinergia(&Some(tabela(cooccurrence::TABLE_VERSION)))
+            .expect("deveria aceitar")
+            .expect("deveria vir tabela");
+        assert_eq!(t.corpus_size, 120);
+        assert_eq!(t.corpus_label.as_deref(), Some("meus decks"));
+        assert_eq!(t.pairs.len(), 1);
+        assert_eq!(t.pairs[0].decks_both, 40);
+    }
+
+    /// Versao desconhecida e recusada com motivo, nao lida pela metade.
+    #[test]
+    fn versao_futura_e_recusada_dizendo_o_que_fazer() {
+        let e = ler_sinergia(&Some(tabela(cooccurrence::TABLE_VERSION + 1)))
+            .expect_err("deveria recusar");
+        assert!(e.contains("versao"), "{e}");
+        assert!(
+            e.contains("--exportar"),
+            "a mensagem tem de dizer como resolver: {e}"
+        );
     }
 }

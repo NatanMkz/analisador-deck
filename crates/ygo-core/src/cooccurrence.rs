@@ -244,6 +244,82 @@ fn bh(ps_ordenados: &[f64], m: usize) -> Vec<f64> {
     q
 }
 
+/// Um par medido, reduzido ao que o grafo precisa saber.
+///
+/// Simetrico de proposito: `a` e sempre o menor passcode. Co-ocorrencia nao
+/// tem direcao, e guardar `(a,b)` e `(b,a)` como coisas distintas abriria a
+/// porta para o site desenhar uma seta onde nao ha nenhuma.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredLink {
+    pub a: CardId,
+    pub b: CardId,
+    pub lift: f64,
+    pub q_value: f64,
+    pub decks_both: usize,
+}
+
+/// A tabela que o CLI exporta e o site consome.
+///
+/// Carrega a procedencia junto com os numeros. Sem `corpus_size` e
+/// `corpus_label`, uma tabela de 8 decks e uma de 8 000 ficam
+/// indistinguiveis na tela, e a primeira nao deveria convencer ninguem.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SynergyTable {
+    /// Versao do formato. O site recusa o que nao entende em vez de adivinhar.
+    pub version: u32,
+    /// Quantos decks foram medidos.
+    pub corpus_size: usize,
+    /// Como a pessoa chamou o corpus, para aparecer na tela.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_label: Option<String>,
+    pub cards_considered: usize,
+    pub pairs_tested: usize,
+    pub max_q: f64,
+    pub min_lift: f64,
+    pub pairs: Vec<MeasuredLink>,
+}
+
+/// Versao de formato corrente.
+pub const TABLE_VERSION: u32 = 1;
+
+impl SynergyTable {
+    pub fn from_report(r: &SynergyReport, cfg: &SynergyConfig, label: Option<String>) -> Self {
+        Self {
+            version: TABLE_VERSION,
+            corpus_size: r.corpus_size,
+            corpus_label: label,
+            cards_considered: r.cards_considered,
+            pairs_tested: r.pairs_tested,
+            max_q: cfg.max_q,
+            min_lift: cfg.min_lift,
+            pairs: r
+                .pairs
+                .iter()
+                .map(|p| MeasuredLink {
+                    a: p.a.min(p.b),
+                    b: p.a.max(p.b),
+                    lift: p.lift,
+                    q_value: p.q_value,
+                    decks_both: p.decks_both,
+                })
+                .collect(),
+        }
+    }
+
+    /// Os pares em que as duas cartas estao no conjunto dado.
+    ///
+    /// Uma tabela medida num corpus grande fala de milhares de cartas; o
+    /// deck na tela tem algumas dezenas. Filtrar aqui evita que o grafo
+    /// receba pares que nao tem onde ser desenhados.
+    pub fn restrito_a(&self, presentes: &BTreeSet<CardId>) -> Vec<MeasuredLink> {
+        self.pairs
+            .iter()
+            .filter(|p| presentes.contains(&p.a) && presentes.contains(&p.b))
+            .copied()
+            .collect()
+    }
+}
+
 /// Quantos decks seriam precisos para que *algum* par pudesse alcancar
 /// `max_q`, com `cartas` cartas em jogo.
 ///

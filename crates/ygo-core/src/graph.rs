@@ -43,6 +43,7 @@
 
 use crate::card::{Attribute, Card, CardId, Frame, Supertype};
 use crate::classify::{self, Role};
+use crate::cooccurrence::{MeasuredLink, SynergyTable};
 use crate::db::CardDb;
 use crate::deck::{Deck, Zone};
 use crate::overrides::Overrides;
@@ -191,6 +192,17 @@ pub struct DeckGraph {
     /// Passcodes do deck que a base nao conhece. Viram buraco no grafo, e e
     /// melhor dizer isso do que analisar um deck pela metade em silencio.
     pub unknown: Vec<CardId>,
+    /// Pares medidos num corpus, quando ha tabela. Fora de `edges` de
+    /// proposito, e nao por capricho de tipo.
+    ///
+    /// `edges` responde "da para chegar nesta carta a partir daquela", e e o
+    /// que alimenta profundidade a partir dos starters, hubs e alcance do
+    /// extra. Co-ocorrencia nao diz nada sobre acesso: duas cartas podem
+    /// andar sempre juntas sem que uma leve a outra. Misturadas, um par
+    /// medido viraria caminho inexistente e toda metrica de alcance passaria
+    /// a mentir — em silencio, que e o pior jeito.
+    #[serde(default)]
+    pub measured: Vec<MeasuredLink>,
     #[serde(skip)]
     adjacency: BTreeMap<CardId, BTreeSet<CardId>>,
     #[serde(skip)]
@@ -209,6 +221,8 @@ struct GraphWire {
     edges: Vec<Edge>,
     #[serde(default)]
     unknown: Vec<CardId>,
+    #[serde(default)]
+    measured: Vec<MeasuredLink>,
 }
 
 impl From<GraphWire> for DeckGraph {
@@ -217,6 +231,7 @@ impl From<GraphWire> for DeckGraph {
             nodes: wire.nodes,
             edges: wire.edges,
             unknown: wire.unknown,
+            measured: wire.measured,
             adjacency: BTreeMap::new(),
             reverse: BTreeMap::new(),
         };
@@ -237,11 +252,37 @@ pub fn build(deck: &Deck, db: &CardDb) -> DeckGraph {
     build_with(deck, db, &Overrides::new())
 }
 
+/// Como [`build_with`], acrescentando os pares medidos de uma tabela.
+///
+/// Os pares entram em `measured`, nunca em `edges`: veja a doc do campo.
+pub fn build_with_synergy(
+    deck: &Deck,
+    db: &CardDb,
+    overrides: &Overrides,
+    tabela: &SynergyTable,
+) -> DeckGraph {
+    let mut g = build_with(deck, db, overrides);
+    let presentes: BTreeSet<CardId> = deck.main.iter().chain(&deck.extra).copied().collect();
+    let mut pares = tabela.restrito_a(&presentes);
+    // Mais forte primeiro, e desempate estavel para a saida nao variar entre
+    // execucoes com os mesmos dados.
+    pares.sort_by(|x, y| {
+        y.lift
+            .partial_cmp(&x.lift)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(x.a.cmp(&y.a))
+            .then(x.b.cmp(&y.b))
+    });
+    g.measured = pares;
+    g
+}
+
 /// Como [`build`], com correcoes manuais de papel nos nos.
 pub fn build_with(deck: &Deck, db: &CardDb, overrides: &Overrides) -> DeckGraph {
     let mut graph = DeckGraph {
         nodes: Vec::new(),
         edges: Vec::new(),
+        measured: Vec::new(),
         unknown: db.missing(deck.main.iter().chain(&deck.extra)),
         adjacency: BTreeMap::new(),
         reverse: BTreeMap::new(),
@@ -933,6 +974,124 @@ impl DeckGraph {
             starter_depths: self.starter_depths(),
             extra_reach: self.extra_deck_reach(),
         }
+    }
+}
+
+#[cfg(test)]
+mod testes_sinergia {
+    use super::*;
+    use crate::cooccurrence::{MeasuredLink, SynergyTable, TABLE_VERSION};
+
+    fn tabela(pares: &[(CardId, CardId, f64)]) -> SynergyTable {
+        SynergyTable {
+            version: TABLE_VERSION,
+            corpus_size: 120,
+            corpus_label: Some("teste".into()),
+            cards_considered: 50,
+            pairs_tested: 1225,
+            max_q: 0.05,
+            min_lift: 1.5,
+            pairs: pares
+                .iter()
+                .map(|&(a, b, lift)| MeasuredLink {
+                    a: a.min(b),
+                    b: a.max(b),
+                    lift,
+                    q_value: 0.001,
+                    decks_both: 40,
+                })
+                .collect(),
+        }
+    }
+
+    /// Carta minima: sem texto, para nenhuma aresta de acesso nascer sozinha.
+    fn carta(id: CardId, nome: &str) -> Card {
+        Card {
+            id,
+            name: nome.into(),
+            supertype: Supertype::Monster,
+            frame: Frame::Effect,
+            desc: String::new(),
+            archetype: None,
+            attribute: Some(Attribute::Light),
+            race: Some("Dragon".into()),
+            level: Some(4),
+            atk: Some(1500),
+            def: Some(1000),
+            limit: None,
+        }
+    }
+
+    /// O ponto todo da separacao: um par medido nao pode virar caminho.
+    #[test]
+    fn par_medido_nao_entra_nas_arestas_nem_nas_metricas() {
+        let deck = Deck {
+            main: vec![89631139; 3],
+            extra: vec![],
+            side: vec![],
+        };
+        let mut db = CardDb::default();
+        db.insert(carta(89631139, "Blue-Eyes White Dragon"));
+        db.insert(carta(38120068, "Trade-In"));
+        let mut deck = deck;
+        deck.main.push(38120068);
+
+        let sem = build_with(&deck, &db, &Overrides::new());
+        let com = build_with_synergy(
+            &deck,
+            &db,
+            &Overrides::new(),
+            &tabela(&[(89631139, 38120068, 4.2)]),
+        );
+
+        assert_eq!(com.edges, sem.edges, "arestas de acesso nao podem mudar");
+        assert_eq!(com.measured.len(), 1);
+        let m = com.metrics();
+        assert_eq!(
+            m.edge_count,
+            sem.metrics().edge_count,
+            "metrica contaminada"
+        );
+    }
+
+    #[test]
+    fn par_fora_do_deck_e_descartado() {
+        let deck = Deck {
+            main: vec![89631139],
+            extra: vec![],
+            side: vec![],
+        };
+        let mut db = CardDb::default();
+        db.insert(carta(89631139, "Blue-Eyes White Dragon"));
+        // 111/222 nao estao no deck; 89631139 so tem metade do par.
+        let t = tabela(&[(111, 222, 9.0), (89631139, 222, 9.0)]);
+        let g = build_with_synergy(&deck, &db, &Overrides::new(), &t);
+        assert!(g.measured.is_empty(), "sobrou {:?}", g.measured);
+    }
+
+    #[test]
+    fn pares_saem_do_mais_forte_para_o_mais_fraco() {
+        let deck = Deck {
+            main: vec![1, 2, 3],
+            extra: vec![],
+            side: vec![],
+        };
+        let mut db = CardDb::default();
+        for id in [1u32, 2, 3] {
+            db.insert(carta(id, &format!("c{id}")));
+        }
+        let t = tabela(&[(1, 2, 2.0), (2, 3, 7.0), (1, 3, 4.0)]);
+        let g = build_with_synergy(&deck, &db, &Overrides::new(), &t);
+        let lifts: Vec<f64> = g.measured.iter().map(|m| m.lift).collect();
+        assert_eq!(lifts, vec![7.0, 4.0, 2.0], "ordem errada");
+    }
+
+    /// Um grafo antigo, sem o campo, ainda tem de ser lido.
+    #[test]
+    fn json_sem_measured_continua_valido() {
+        let j = r#"{"nodes":[],"edges":[],"unknown":[]}"#;
+        let g: DeckGraph = serde_json::from_str(j).expect("devia aceitar");
+        assert!(g.measured.is_empty());
     }
 }
 

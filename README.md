@@ -410,6 +410,36 @@ usar. O motor funciona com qualquer corpus; o que falta é um conjunto de
 listas de torneio que possa ser redistribuído, e isso não é um problema de
 código.
 
+### Levando para o site
+
+O CLI exporta a tabela e o grafo do site a consome:
+
+```bash
+ygo sinergia ./meus-decks --exportar web/public/sinergia.json --rotulo "meus decks, dez/2026"
+```
+
+Os pares medidos entram no grafo como traços **tracejados e sem seta**, numa
+cor que não é de nenhum papel nem de nenhum tipo de acesso. Sem seta porque
+co-ocorrência não tem direção; tracejados para que ninguém confunda "foi lido
+no texto da carta" com "foi contado em decks" — a diferença importa, e a
+legenda não deveria ser necessária para percebê-la.
+
+Abaixo do grafo aparece a procedência: quantos pares daquele deck foram
+medidos, em quantos decks, com que corte. Uma tabela de 8 decks e uma de
+8 000 não podem parecer a mesma coisa na tela.
+
+No código elas ficam em `DeckGraph.measured`, e **não** em `edges`. As
+arestas respondem "dá para chegar nesta carta a partir daquela", e são o que
+alimenta profundidade a partir dos starters, hubs e alcance do extra deck.
+Co-ocorrência não diz nada sobre acesso. Misturadas, um par medido viraria
+caminho inexistente e toda métrica de alcance passaria a mentir — em
+silêncio, que é o pior jeito.
+
+**O repositório não traz tabela nenhuma**, e `web/public/sinergia.json` está
+no `.gitignore`. Sem o arquivo o site é exatamente o que sempre foi; com ele,
+ganha a camada. Quem gerar a sua e quiser publicar, tire a linha do
+`.gitignore`.
+
 ### O que isso não prova
 
 Co-ocorrência não é causa. Duas cartas podem andar juntas por fazerem parte do
