@@ -4,8 +4,9 @@
 # ingles. Papeis: starter, extender, handtrap, boardbreaker, consistency,
 # interaction, garnet, filler.
 
-# Bingo Machine busca tres cartas; a heuristica le como consistencia pura,
-# mas neste deck ela e o que inicia a linha.
+# Bingo Machine busca tres cartas, mas a heuristica responde filler: o texto
+# nao casa com nenhum padrao de busca que ela reconhece. Neste deck ela e o
+# que inicia a linha.
 Bingo Machine, Go!!! = starter
 
 # Trade-In descarta um nivel 8 para comprar duas: o Blue-Eyes na mao deixa de

@@ -235,6 +235,57 @@ ativas" conta o que está **aplicado**, não o rascunho: ele fica ao lado dos
 números que aquelas correções produziram, e contar o rascunho faria a tela
 dizer duas coisas opostas ao mesmo tempo.
 
+## As correções viram teste
+
+Cada linha que você escreve num arquivo de papéis é um julgamento humano
+sobre uma carta — dado rotulado à mão, que é caro. Até aqui era descartado
+depois de usado. `ygo casos` o transforma em suíte de regressão:
+
+```bash
+ygo casos --papeis-de exemplos/papeis-exemplo.txt
+ygo casos --papeis-de a.txt --papeis-de b.txt --conferir
+```
+
+### Por que o teste não cobra acerto
+
+O desenho óbvio seria guardar `(carta, papel certo)` e exigir que `classify`
+acerte. Isso nasce vermelho: **todo caso aqui é, por definição, um caso que a
+heurística errou.** A suíte ficaria quebrada desde o primeiro registro, e
+ninguém poderia acrescentar um caso sem antes consertar a heurística — então
+ninguém acrescentaria nenhum, e os dados continuariam no lixo.
+
+Cada caso guarda duas respostas: a sua (`expected`) e a que a heurística deu
+quando o caso foi gravado (`heuristic`). O teste cobra que a segunda **não
+mude**:
+
+| Situação | O que acontece |
+| --- | --- |
+| Registrar um erro conhecido | Build segue verde; o erro fica documentado |
+| Estragar o que funcionava | Build quebra — é para isto que a suíte existe |
+| Consertar a heurística | Build quebra também, de propósito |
+
+O terceiro caso é deliberado. Uma melhora que não é registrada some, e na
+regressão seguinte ninguém sabe que existia. Quebrar obriga a gravar o novo
+estado e deixa a melhora no histórico.
+
+A acurácia sai no relatório para dar para medir progresso em vez de achismo.
+Ela é baixa por construção — o conjunto só tem cartas em que a heurística
+errou alguma vez, então não é a acurácia dela no geral, e serve para comparar
+com ela mesma ao longo do tempo.
+
+### Detalhes que importam
+
+O caso guarda a **carta inteira**, não só o passcode. O teste roda offline e
+tem de ser determinístico: se dependesse da rede, uma mudança na base da
+YGOPRODeck viraria falha de regressão aqui, culpando o código errado. O
+arquivo entra por `include_str!`, em tempo de compilação, para `ygo-core` não
+passar a fazer I/O justamente nos testes.
+
+As notas que você escrever no arquivo **sobrevivem à regeneração** — são o
+único registro de *por que* você discordou. Uma chave que não resolve para
+carta nenhuma é erro, não aviso: um julgamento perdido em silêncio só faz a
+suíte encolher sem ninguém notar.
+
 ## De que o deck morre
 
 O comando `vuln` e a seção equivalente no site respondem três perguntas que a
@@ -645,7 +696,7 @@ cargo build -p ygo-wasm --target wasm32-unknown-unknown
 
 Tudo abaixo tem teste e foi verificado rodando, não só compilando.
 
-**Núcleo (`ygo-core`), 273 testes:**
+**Núcleo (`ygo-core`), 288 testes:**
 
 - Parser e serializador de `.ydk`, ida e volta preservando o deck, erro com
   número da linha, tolerância a CRLF e comentários.
@@ -669,6 +720,8 @@ Tudo abaixo tem teste e foi verificado rodando, não só compilando.
   completo, em vez de parar no primeiro erro.
 - `overrides`: correção manual da classificação, com erro apontando a linha e
   aviso para entrada que não casou com nenhuma carta.
+- `casos`: regressão da heurística a partir das correções manuais; fixa a
+  resposta atual em vez de exigir acerto, para a suíte poder crescer.
 - `cooccurrence`: sinergia medida num corpus de decks, com teste exato de
   Fisher e correção de multiplicidade. **Só no CLI**: o site não tem corpus, e
   a interface certa para isso seria consumir uma tabela já calculada, não

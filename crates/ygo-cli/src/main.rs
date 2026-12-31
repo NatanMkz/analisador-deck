@@ -3,12 +3,14 @@
 //! Esta camada so orquestra: le argumentos, pede dados a `ygo-data`, chama
 //! `ygo-core` e formata. Nenhuma regra de dominio mora aqui.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use ygo_core::analysis::{self, DeckAnalysis};
 use ygo_core::card::CardId;
+use ygo_core::casos::{self, Caso, Casos, Mudanca};
 use ygo_core::condition::Condition;
 use ygo_core::cooccurrence::{self, Corpus, SynergyConfig, SynergyReport, SynergyTable, Veredito};
 use ygo_core::db::CardDb;
@@ -76,6 +78,31 @@ enum Command {
     },
     /// Mede de que o deck morre: dependencia de carta unica, handtraps e
     /// disputa pela Normal Summon.
+    /// Transforma correcoes de papel em casos de regressao da heuristica
+    #[command(
+        long_about = "Le arquivos de correcao de papel e grava um arquivo de casos.\n\n\
+Cada linha que voce escreveu e um julgamento humano sobre uma carta, e e \
+disso que a suite de regressao vive. O caso guarda a carta inteira, o papel \
+que voce afirmou e o que a heuristica respondia na hora.\n\n\
+Registrar um erro conhecido nao quebra a build: o teste cobra que a resposta \
+da heuristica nao MUDE, nao que ela acerte. Estragar o que funcionava quebra, \
+e consertar tambem — para a melhora ficar registrada em vez de passar batida.\n\n\
+Notas ja escritas no arquivo de saida sao preservadas."
+    )]
+    Casos {
+        /// Arquivos de correcao de papel; pode repetir
+        #[arg(long = "papeis-de", value_name = "ARQUIVO", required = true)]
+        entradas: Vec<PathBuf>,
+
+        /// Onde gravar os casos
+        #[arg(long, default_value = "casos/papeis.json", value_name = "ARQUIVO")]
+        saida: PathBuf,
+
+        /// So mostra o que mudaria, sem gravar
+        #[arg(long)]
+        conferir: bool,
+    },
+
     /// Mede sinergia por co-ocorrencia num corpus de decks
     #[command(
         long_about = "Procura pares de cartas que aparecem juntos mais do que o \
@@ -221,6 +248,117 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("  pelo menos 2 ....... {}", pct(d.at_least(2)));
             println!("  exatamente 0 ....... {}", pct(d.exactly(0)));
             println!("  copias esperadas ... {:.2}", d.expected());
+            Ok(())
+        }
+
+        Command::Casos {
+            entradas,
+            saida,
+            conferir,
+        } => {
+            // Junta tudo antes de tocar a rede: uma consulta so, e chave
+            // repetida entre arquivos vira erro aqui e nao caso duplicado.
+            let mut ids: Vec<CardId> = Vec::new();
+            let mut nomes: Vec<String> = Vec::new();
+            let mut papel_de_id: BTreeMap<CardId, ygo_core::classify::Role> = BTreeMap::new();
+            let mut papel_de_nome: BTreeMap<String, ygo_core::classify::Role> = BTreeMap::new();
+
+            for arq in &entradas {
+                let txt = std::fs::read_to_string(arq)
+                    .map_err(|e| format!("nao consegui ler {}: {e}", arq.display()))?;
+                let ov = overrides::parse(&txt).map_err(|e| format!("{}: {e}", arq.display()))?;
+                for (id, papel) in ov.por_id() {
+                    if papel_de_id.insert(id, papel).is_some() {
+                        return Err(format!("passcode {id} aparece em mais de um arquivo").into());
+                    }
+                    ids.push(id);
+                }
+                for (nome, papel) in ov.por_nome() {
+                    if papel_de_nome.insert(nome.to_string(), papel).is_some() {
+                        return Err(format!("{nome:?} aparece em mais de um arquivo").into());
+                    }
+                    nomes.push(nome.to_string());
+                }
+            }
+
+            let cliente = ygo_data::Client::new(&cli.cache).offline(cli.offline);
+            let por_id = if ids.is_empty() {
+                CardDb::default()
+            } else {
+                cliente.ensure_cards(&ids)?.0
+            };
+            let por_nome = if nomes.is_empty() {
+                CardDb::default()
+            } else {
+                cliente.ensure_by_names(&nomes)?.0
+            };
+
+            // Notas ja escritas a mao no arquivo de saida nao podem ser
+            // perdidas numa regeracao: sao o unico registro do porque.
+            let notas: BTreeMap<CardId, String> = std::fs::read_to_string(&saida)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Casos>(&t).ok())
+                .map(|c| {
+                    c.casos
+                        .into_iter()
+                        .filter_map(|x| x.note.map(|n| (x.card.id, n)))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut novos = Casos::new();
+            let mut sem_carta: Vec<String> = Vec::new();
+
+            for (id, papel) in &papel_de_id {
+                match por_id.get(*id) {
+                    Some(c) => novos.casos.push(Caso {
+                        card: c.clone(),
+                        expected: *papel,
+                        heuristic: ygo_core::classify::classify(c).role,
+                        note: notas.get(id).cloned(),
+                    }),
+                    None => sem_carta.push(format!("#{id}")),
+                }
+            }
+            for (nome, papel) in &papel_de_nome {
+                match por_nome.get_by_name(nome) {
+                    Some(c) => novos.casos.push(Caso {
+                        card: c.clone(),
+                        expected: *papel,
+                        heuristic: ygo_core::classify::classify(c).role,
+                        note: notas.get(&c.id).cloned(),
+                    }),
+                    None => sem_carta.push(nome.clone()),
+                }
+            }
+            novos.casos.sort_by_key(|c| c.card.id);
+
+            if !sem_carta.is_empty() {
+                // Nao e so aviso: um caso que nao virou caso e um julgamento
+                // humano perdido, e em silencio a suite so fica menor.
+                return Err(format!(
+                    "nao achei na base: {}. Confira a grafia em ingles, ou use o passcode.",
+                    sem_carta.join(", ")
+                )
+                .into());
+            }
+
+            let antigos: Option<Casos> = std::fs::read_to_string(&saida)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok());
+            imprimir_casos(&novos, antigos.as_ref());
+
+            if conferir {
+                eprintln!("\n(--conferir: nada foi gravado)");
+            } else {
+                if let Some(pai) = saida.parent()
+                    && !pai.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(pai)?;
+                }
+                std::fs::write(&saida, serde_json::to_string_pretty(&novos)? + "\n")?;
+                eprintln!("\n{} caso(s) em {}.", novos.len(), saida.display());
+            }
             Ok(())
         }
 
@@ -1021,4 +1159,90 @@ fn nome_de(db: &CardDb, id: CardId) -> String {
     db.get(id)
         .map(|c| c.name.clone())
         .unwrap_or_else(|| format!("#{id}"))
+}
+
+/// Mostra o estado dos casos e, quando ha arquivo anterior, o que mudou.
+fn imprimir_casos(novos: &Casos, antigos: Option<&Casos>) {
+    titulo("Casos de papel");
+
+    let r = casos::avaliar(novos);
+    println!(
+        "{} caso(s); a heuristica concorda com voce em {} ({:.0}%).",
+        r.total,
+        r.acertos,
+        r.acuracia() * 100.0
+    );
+    if r.total > r.acertos {
+        println!(
+            "{} erro(s) conhecido(s), registrados como tal.",
+            r.total - r.acertos
+        );
+    }
+
+    // O relatorio que importa e contra o arquivo que ja estava no disco: e
+    // ele que o teste usa, e e dele que a build vai reclamar.
+    if let Some(velho) = antigos {
+        let antes: BTreeMap<u32, &Caso> = velho.casos.iter().map(|c| (c.card.id, c)).collect();
+        let mut mudancas: Vec<String> = Vec::new();
+        let mut novos_casos = 0usize;
+
+        for c in &novos.casos {
+            match antes.get(&c.card.id) {
+                None => novos_casos += 1,
+                Some(v) if v.heuristic != c.heuristic => {
+                    let m = if c.heuristic == c.expected {
+                        Mudanca::Corrigiu
+                    } else if v.heuristic == c.expected {
+                        Mudanca::Quebrou
+                    } else {
+                        Mudanca::TrocouDeErro
+                    };
+                    mudancas.push(format!(
+                        "  {} — {}: {} -> {} (voce disse {})",
+                        c.card.name,
+                        m.label(),
+                        v.heuristic.label(),
+                        c.heuristic.label(),
+                        c.expected.label()
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+
+        let sumiram: Vec<&str> = velho
+            .casos
+            .iter()
+            .filter(|v| !novos.casos.iter().any(|c| c.card.id == v.card.id))
+            .map(|v| v.card.name.as_str())
+            .collect();
+
+        println!();
+        if novos_casos > 0 {
+            println!("{novos_casos} caso(s) novo(s).");
+        }
+        if !sumiram.is_empty() {
+            println!("saíram dos arquivos de correcao: {}", sumiram.join(", "));
+        }
+        if mudancas.is_empty() {
+            println!("Nenhuma resposta da heuristica mudou.");
+        } else {
+            println!("A heuristica mudou de resposta em {}:", mudancas.len());
+            for m in &mudancas {
+                println!("{m}");
+            }
+        }
+    }
+
+    if !r.estavel() {
+        println!();
+        for l in quebrar(
+            "As divergencias acima sao contra o que estava gravado. Gravar de novo aceita \
+             o estado atual como a nova referencia — confira se a mudanca era a que voce \
+             queria antes de fazer isso.",
+            68,
+        ) {
+            println!("  {l}");
+        }
+    }
 }

@@ -27,6 +27,7 @@
 
 pub mod analysis;
 pub mod card;
+pub mod casos;
 pub mod classify;
 pub mod condition;
 pub mod cooccurrence;

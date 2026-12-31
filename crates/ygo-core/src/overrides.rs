@@ -91,6 +91,20 @@ impl Overrides {
         self.by_id.len() + self.by_name.len()
     }
 
+    /// As correcoes por passcode: `(passcode, papel)`.
+    pub fn por_id(&self) -> impl Iterator<Item = (CardId, Role)> + '_ {
+        self.by_id.iter().map(|(&id, e)| (id, e.role))
+    }
+
+    /// As correcoes por nome, na grafia original: `(nome, papel)`.
+    ///
+    /// Grafia original e nao a normalizada porque quem consome isto vai
+    /// consultar a base por nome, e a base conhece "Bingo Machine, Go!!!",
+    /// nao "bingo machine go".
+    pub fn por_nome(&self) -> impl Iterator<Item = (&str, Role)> + '_ {
+        self.by_name.values().map(|e| (e.raw.as_str(), e.role))
+    }
+
     /// O papel definido para esta carta, se houver.
     ///
     /// O passcode ganha do nome: e a chave que nao tem ambiguidade, entao

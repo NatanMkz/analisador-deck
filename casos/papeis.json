@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "casos": [
+    {
+      "card": {
+        "id": 89631139,
+        "name": "Blue-Eyes White Dragon",
+        "supertype": "monster",
+        "frame": "normal",
+        "desc": "This legendary dragon is a powerful engine of destruction. Virtually invincible, very few have faced this awesome creature and lived to tell the tale.",
+        "archetype": "Blue-Eyes",
+        "attribute": "LIGHT",
+        "race": "Dragon",
+        "level": 8,
+        "atk": 3000,
+        "def": 2500,
+        "limit": null
+      },
+      "expected": "filler",
+      "heuristic": "garnet",
+      "note": "Vanilla de nivel 8 sem efeito, entao a heuristica chama de garnet. Com Trade-In na lista ela deixa de ser carta morta, e a heuristica nao modela interacao entre cartas."
+    },
+    {
+      "card": {
+        "id": 93437091,
+        "name": "Bingo Machine, Go!!!",
+        "supertype": "spell",
+        "frame": "spell",
+        "desc": "Reveal 3 cards from your Deck that each meets at least 1 of the criteria listed below, your opponent randomly picks 1 for you to add to your hand, and you shuffle the rest into your Deck. You can only activate 1 \"Bingo Machine, Go!!!\" per turn.\r\n● \"Blue-Eyes\" monster\r\n● Spell/Trap that specifically lists the card \"Blue-Eyes White Dragon\" or \"Blue-Eyes Ultimate Dragon\", except \"Bingo Machine, Go!!!\"",
+        "archetype": "Blue-Eyes",
+        "attribute": null,
+        "race": "Normal",
+        "level": null,
+        "atk": null,
+        "def": null,
+        "limit": null
+      },
+      "expected": "starter",
+      "heuristic": "filler",
+      "note": "Busca tres cartas, mas a heuristica responde filler: o texto nao casa com nenhum padrao de busca que ela reconhece. Neste deck e o que inicia a linha."
+    }
+  ]
+}
